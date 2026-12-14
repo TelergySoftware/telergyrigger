@@ -1292,8 +1292,8 @@ class TGR_OT_BindSwitch(bpy.types.Operator):
         var = driver.variables.new()
         var.name = "switch"
         var.type = 'SINGLE_PROP'
-        var.targets[0].id_type = 'ARMATURE'
-        var.targets[0].id = armature.data
+        var.targets[0].id_type = 'OBJECT'
+        var.targets[0].id = armature
         var.targets[0].data_path = self.data_path
     
     def draw(self, context):
