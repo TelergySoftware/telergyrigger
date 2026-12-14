@@ -387,11 +387,18 @@ class TGR_OT_SelectBonesByName(bpy.types.Operator):
     bl_label = "Select Bones By Name"
     bl_options = {"REGISTER", "UNDO"}
 
-    bone_name: bpy.props.StringProperty(name="Bone Name", description="Name of bones to be selected")
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self.shift = False
+    search_text: bpy.props.StringProperty(
+        name="Search",
+        description="Text to search inside of Bone Names"
+    )    
+    extend: bpy.props.BoolProperty(
+        name="Extend",
+        description="Toggle it on to keep the current selection"
+    )
+    case_sensitive: bpy.props.BoolProperty(
+        name="Use Case",
+        description="Toggle it on to make search case sensitive"
+    )
 
     @classmethod
     def poll(cls, context):
@@ -406,29 +413,40 @@ class TGR_OT_SelectBonesByName(bpy.types.Operator):
         return is_armature and (is_edit_mode or is_pose_mode)
 
     def execute(self, context):
-        if not self.shift:
+        if not self.extend:
             # Deselect all bones
             if context.mode == 'EDIT_ARMATURE':
                 bpy.ops.armature.select_all(action='DESELECT')
             elif context.mode == 'POSE':
                 bpy.ops.pose.select_all(action='DESELECT')
-
+        
+        search = self.search_text if self.case_sensitive else self.search_text.lower()
         if context.mode == 'EDIT_ARMATURE':
             for edit_bone in context.active_object.data.edit_bones:
-                if self.bone_name in edit_bone.name:
+                bone_name = edit_bone.name if self.case_sensitive else edit_bone.name.lower()
+                if search in bone_name:
                     edit_bone.select = True
                     edit_bone.select_head = True
                     edit_bone.select_tail = True
         elif context.mode == 'POSE':
             for pose_bone in context.active_object.pose.bones:
-                if self.bone_name in pose_bone.name:
+                bone_name = pose_bone.name if self.case_sensitive else pose_bone.name.lower()
+                if search in bone_name:
                     pose_bone.select = True
 
         return {"FINISHED"}
+    
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "search_text", text="", placeholder="Search")
+        
+        row = layout.row(align=True)
+        row.prop(self, "extend", toggle=True)
+        row.prop(self, "case_sensitive", toggle=True)
+        
+        
 
     def invoke(self, context, event):
-        # Check if the shift key is pressed
-        self.shift = event.shift
         wm = context.window_manager
         return wm.invoke_props_dialog(self)
 
