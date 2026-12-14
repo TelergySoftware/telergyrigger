@@ -34,6 +34,8 @@ from .tgr_pose_mode_operators import (TGR_OT_AddPivotController,
 from .tgr_ui_operators import (
                                TGR_OT_CreateExecutable,
                                TGR_OT_GenerateUI,
+                               TGR_OT_EditExecutable,
+                               TGR_OT_ReloadExecutable,
                                )
 # Add classes from tgr_utilities_operators
 from .tgr_utilities_operators import (TGR_OT_AddPrefix,
@@ -101,7 +103,8 @@ OPERATOR_CLASSES = [
     # UI Operators
     TGR_OT_CreateExecutable,
     TGR_OT_GenerateUI,
-
+    TGR_OT_ReloadExecutable,
+    TGR_OT_EditExecutable,
     # Utilities Operators
     TGR_OT_AddPrefix,
     TGR_OT_AddSuffix,

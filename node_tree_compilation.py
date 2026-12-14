@@ -1,832 +1,1013 @@
+import re
+import traceback
+from contextlib import contextmanager
 import bpy
-from bpy.types import Node, NodeSocket
+from bpy.types import Node, NodeSocket, NodeTree
 
 
-# Global scope storage for registered panels
-TGR_EXEC_SCOPES = {}
+# =========================================================================
+# Globals & Per-Tree Compilation State
+# =========================================================================
 
-def get_cached_blender_icons():
+VALID_SECTIONS = ("callbacks", "property_groups", "operators", "panels")
+
+# Per-script runtime state:
+# {
+#   script_name: {
+#       "namespace": dict,          # Shared globals dict across all sections
+#       "pg_classes": list,         # Currently registered PropertyGroup classes
+#       "pg_pointers": list[tuple], # [(bpy.types.Object | PoseBone, attr_name), ...]
+#       "op_classes": list,         # Currently registered Operator classes
+#       "panel_classes": list,      # Currently registered Panel classes
+#   }
+# }
+TGR_RUNTIME_STATE: dict[str, dict] = {}
+
+
+class TreeCompilationState:
+    def __init__(self):
+        self.sections: dict[str, str] = {}
+        self.dirty_sections: set[str] = set(VALID_SECTIONS)
+
+    def set_dirty_sections(self, *sections: str):
+        for section in sections:
+            if section not in VALID_SECTIONS:
+                raise RuntimeError(
+                    f"'{section}' is not a valid section. Expected one of {VALID_SECTIONS}")
+            self.dirty_sections.add(section)
+
+    def set_clean_sections(self, *sections: str):
+        for section in sections:
+            self.dirty_sections.discard(section)
+
+
+TREE_COMPILATION_STATES: dict[int, TreeCompilationState] = {}
+
+
+def get_tree_state(tree: NodeTree) -> TreeCompilationState:
+    key = tree.as_pointer()
+    if key not in TREE_COMPILATION_STATES:
+        TREE_COMPILATION_STATES[key] = TreeCompilationState()
+
+    return TREE_COMPILATION_STATES[key]
+
+
+def get_cached_blender_icons() -> tuple[tuple[str, str, str, str, int]]:
     """Dynamic EnumProperty callback that displays all icons with visual previews"""
     items = bpy.types.UILayout.bl_rna.functions['label'].parameters['icon'].enum_items
-    
+
     # Format: (identifier, label, description, icon_name, numeric_id)
-    return [
+    return tuple([
         (item.identifier, item.name, item.description, item.identifier, idx)
         for idx, item in enumerate(items)
-    ]
+    ])
+
 
 # Cached Blender icons
 BLENDER_ICONS = get_cached_blender_icons()
 
 
-class NodeTreeCompiler:
-    """Compiler for TGR node trees to generate UI code"""
+# =========================================================================
+# Naming Helpers
+# =========================================================================
+def clean_name(name: str) -> str:
+    """Returns the given name with all non-alphanumeric characters replaced by a single underscore"""
+    clean_name = re.sub(r'[^a-zA-Z0-9]+', '_', name).strip('_')
 
-    def __init__(self, layout_tree, armature):
-        self.layout_tree = layout_tree
+    if not clean_name:
+        return "default"
+
+    if not re.search(r'[a-zA-Z]', clean_name):
+        return f"n_{clean_name}"
+
+    return re.sub(r'^(\d+)_*(.+)$', r'\2_\1', clean_name)
+
+# =========================================================================
+# Compiler Context and Writer
+# =========================================================================
+
+class CompilerContext:
+    """Single-pass index of nodes by bl_idname + deduplication helper"""
+
+    def __init__(self, tree, armature):
+        self.tree = tree
         self.armature = armature
-        try:
-            self.panel_nodes = [node for node in self.layout_tree.nodes if node.bl_idname == "TGR_LY_ND_Panel"]
-        except AttributeError:
-            self.panel_nodes = []
-        try:
-            self.callback_nodes = []
-            for node in self.layout_tree.nodes:
-                if node.bl_idname == "TGR_EX_Callback":
-                    exists = any(callback_node.name == node.name for callback_node in self.callback_nodes)
-                    if not exists:
-                        self.callback_nodes.append(node)
-        except AttributeError:
-            self.callback_nodes = []
-        try:
-            self.operator_nodes = []
-            for node in self.layout_tree.nodes:
-                if node.bl_idname == "TGR_EX_Operator":
-                    exists = any(operator_node.name == node.name for operator_node in self.operator_nodes)
-                    if not exists:
-                        self.operator_nodes.append(node)
-        except AttributeError:
-            self.operator_nodes = []
-        try:
-            self.property_group_nodes = []
-            for node in self.layout_tree.nodes:
-                if node.bl_idname == "TGR_DT_ND_PropertyGroup":
-                    exists = any(property_group_node.name == node.name for property_group_node in self.property_group_nodes)
-                    if not exists:
-                        self.property_group_nodes.append(node)
-        except AttributeError:
-            self.property_group_nodes = []
-        self.indent_level = 0
-        self._generated_code = []
+        self.nodes_by_type: dict[str, list[Node]] = {}
+
+        for node in tree.nodes:
+            self.nodes_by_type.setdefault(node.bl_idname, []).append(node)
+
+    def nodes(self, bl_idname: str) -> list[Node]:
+        return self.nodes_by_type.get(bl_idname, ())
+
+    def unique_nodes(self, bl_idname: str, key_attr: str = "name") -> list[Node]:
+        seen = set()
+        unique = []
+        for node in self.nodes(bl_idname):
+            key = getattr(node, key_attr, node.name)
+            if key not in seen:
+                seen.add(key)
+                unique.append(node)
+        return unique
+
+
+class Writer:
+    """Manages writing the compiled code"""
+
+    def __init__(self):
+        self._lines: list[str] = []
+        self._indent_level: int = 0
 
     @property
-    def generated_code(self) -> str:
-        return "\n".join(self._generated_code)
+    def generated_code(self):
+        return "\n".join(self._lines)
 
-    def _indent(self) -> str:
-        return "    " * self.indent_level
+    def new_line(self, text: str = "") -> None:
+        self._lines.append("    " * self._indent_level + text)
 
-    def _new_line(self, line: str):
-        self._generated_code.append(f"{self._indent()}{line}")
-
-    def _set_boilerplate(self):
-        """Set the boilerplate code for the generated script"""
-        self._new_line("# This script is auto-generated by the Telergy Rigger UI Compiler")
-        self._new_line("import bpy")
-        self._new_line("from bpy.types import Panel, PropertyGroup")
-        self._new_line("")
-        self._new_line("")
-        self._new_line("# =========================================================================")
-        self._new_line("# Global Variables")
-        self._new_line("# =========================================================================")
-        self._new_line(f"ARMATURE_NAME = '{self.armature.name}'")
-        self._new_line(f"ARMATURE = bpy.data.objects[ARMATURE_NAME]")
-
-    def _set_classes_to_register(self):
-        """Set the classes to register in the generated script"""
-        self._new_line("# Add all the classes to register here:")
-        self._new_line("CLASSES = [")
-        self.indent_level += 1
-        self._new_line("#Property Groups")
-        for node in self.property_group_nodes:
-            self._new_line(f"TGR_PG_{node.name.replace(' ', '_')},")
-        self._new_line("#Operators")
-        for node in self.operator_nodes:
-            self._new_line(f"TGR_OT_{node.name.replace(' ', '_')},")
-        self._new_line("#Panels")
-        for node in self.panel_nodes:
-            self._new_line(f"TGR_PT_{node.name.replace(' ', '_')},")
-        self.indent_level -= 1
-        self._new_line("]")
-
-    def _value_node_string_get(self, value_node: Node) -> str:
-        """Compile value nodes into Python code"""
-        match value_node.bl_idname:
-            case 'TGR_LY_ND_Value':
-                return f"{value_node.value}"
-            case 'TGR_LY_ND_CustomProp':
-                if value_node.target.type != 'ARMATURE':
-                    return f"bpy.data.objects['{value_node.target.name}']['{value_node.property_name}']"
-                else:
-                    return f"bpy.data.objects['{value_node.target.name}'].pose.bones['{value_node.subtarget}']['{value_node.property_name}']"
-            case 'TGR_LY_ND_Prop':
-                current_node_name = value_node.current_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()
-                prop_node_name = value_node.current_node.outputs[0].links[0].to_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower() if value_node.current_node.outputs[0].is_linked else None
-
-                return f"ARMATURE.{prop_node_name}.{current_node_name}"
-
-            case 'TGR_ND_Float':
-                return f"{value_node.default_value}"
-            case 'TGR_ND_Integer':
-                return f"{value_node.default_value}"
-            case _:
-                # TODO: Show the connection is not valid
-                pass
-
-    def _compile_compare_node(self, compare_node: Node) -> str:
-        """Compile compare nodes into Python code"""
-        try:
-            value_a = self._value_node_string_get(compare_node.inputs[0].links[0].from_node)
-            value_b = self._value_node_string_get(compare_node.inputs[1].links[0].from_node)
-        except IndexError:
-            print("[TGR COMPILE COMPARE] Both input nodes must be connected")
+    def write_block(self, text_block: str) -> None:
+        if not text_block:
             return
-        condition = ""
-        match compare_node.operation:
-            case 'EQUAL':
-                condition = f"{value_a} == {value_b}"
-                pass
-            case 'NOT_EQUAL':
-                condition = f"{value_a} != {value_b}"
-                pass
-            case 'LESS':
-                condition = f"{value_a} < {value_b}"
-                pass
-            case 'GREATER':
-                condition = f"{value_a} > {value_b}"
-                pass
-            case 'LESS_EQUAL':
-                condition = f"{value_a} <= {value_b}"
-                pass
-            case 'GREATER_EQUAL':
-                condition = f"{value_a} >= {value_b}"
-                pass
-            case 'EXPRESSION':
-                if not (compare_node.inputs[0].is_linked or compare_node.inputs[1].is_linked):
-                    # TODO: Both sockets must be linked
-                    pass
-                condition = f"{compare_node.expression}"
-                condition = condition.replace('A', value_a)
-                condition = condition.replace('B', value_b)
-        if compare_node.outputs[0].links[0].to_node.bl_idname == 'TGR_FC_ND_If':
-            self._new_line(f"if {condition}:")
-            self.indent_level += 1
+        for line in text_block.splitlines():
+            self.new_line(line)
 
-        return condition
-    
-    def _get_bone_collection_condition(self, bone_collection_node: Node, socket: NodeSocket) -> str:
-        """Get the condition for a bone collection node based on the connected socket"""
-        if socket.name == "Is Visible":
-            return f"ARMATURE.data.collections_all['{bone_collection_node.collection_name}'].is_visible"
-        elif socket.name == "Is Solo":
-            return f"ARMATURE.data.collections_all['{bone_collection_node.collection_name}'].is_solo"
-        else:
-            print(f"[TGR COMPILE BONE COLLECTION] Unsupported socket: {socket.name}")
-            return None
+    def add_section(self, title: str) -> None:
+        self.new_line(
+            "# =========================================================================")
+        self.new_line(f"# {title}")
+        self.new_line(
+            "# =========================================================================")
 
-    def _get_condition(self, node: Node, socket: NodeSocket) -> str:
+    def indent(self, amount: int = 1) -> None:
+        self._indent_level += amount
+
+    def dedent(self, amount: int = 1) -> None:
+        if self._indent_level - amount < 0:
+            raise RuntimeError("Cannot dedent below zero")
+        self._indent_level -= amount
+
+    @contextmanager
+    def indented(self, amount: int = 1):
+        self.indent(amount)
+        try:
+            yield
+        finally:
+            self.dedent(amount)
+
+
+# =========================================================================
+# Standalone Boilerplate and Registration Code Generation
+# =========================================================================
+
+def boilerplate_get(tree_context: CompilerContext) -> str:
+    """Returns the boilerplate code for the generated script"""
+    writer = Writer()
+
+    writer.new_line(
+        "# This script is auto-generated by the Telergy Rigger UI Compiler")
+    writer.new_line("import bpy")
+    writer.new_line(f"from bpy.types import PropertyGroup, Operator, Panel")
+    writer.new_line("from dataclasses import dataclass")
+    writer.new_line("")
+    writer.add_section("GLOBAL VARIABLES")
+    writer.new_line("@dataclass")
+    writer.new_line("class Global_Properties:")
+    with writer.indented():
+        writer.new_line(f"ARMATURE_NAME: str = '{tree_context.armature.name}'")
+        writer.new_line("@property")
+        writer.new_line("def ARMATURE(self):")
+        with writer.indented():
+            writer.new_line("return bpy.data.objects[self.ARMATURE_NAME]")
+        writer.new_line()
+        writer.new_line("@property")
+        writer.new_line("def collections_all(self):")
+        with writer.indented():
+            writer.new_line("return self.ARMATURE.data.collections_all")
+
+    writer.new_line("")
+    writer.new_line("GP = Global_Properties()")
+
+    return writer.generated_code
+
+
+def footer_get() -> str:
+    """Returns the footer code with register/unregister, relink drivers and main execution"""
+    writer = Writer()
+    writer.add_section("CLASSES TO REGISTER")
+    writer.new_line("CLASSES = [")
+    with writer.indented():
+        writer.new_line("*PG_CLASSES,")
+        writer.new_line("*OP_CLASSES,")
+        writer.new_line("*PANEL_CLASSES")
+    writer.new_line("]")
+    writer.new_line()
+
+    writer.add_section("REGISTER AND UNREGISTER FUNCTIONS")
+    writer.new_line("def register():")
+    with writer.indented():
+        writer.new_line("for cls in CLASSES:")
+        with writer.indented():
+            writer.new_line("bpy.utils.register_class(cls)")
+        writer.new_line()
+        writer.new_line(
+            "for prop_name, pg_cls in PG_POINTER_SPECS:")
+        with writer.indented():
+            writer.new_line("setattr(bpy.types.Object, prop_name, bpy.props.PointerProperty(type=pg_cls))")
+    writer.new_line()
+
+    writer.new_line("def unregister():")
+    with writer.indented():
+        writer.new_line("for prop_name, _ in PG_POINTER_SPECS:")
+        with writer.indented():
+            writer.new_line("if hasattr(bpy.types.Object, prop_name):")
+            with writer.indented():
+                writer.new_line("delattr(bpy.types.Object, prop_name)")
+        writer.new_line("for cls in reversed(CLASSES):")
+        with writer.indented():
+            writer.new_line("bpy.utils.unregister_class(cls)")
+    writer.new_line()
+
+    writer.add_section("DRIVERS RELINKING")
+    writer.new_line("def relink_drivers():")
+    with writer.indented():
+        writer.new_line("if GP.ARMATURE.animation_data:")
+        with writer.indented():
+            writer.new_line(
+                "for driver in GP.ARMATURE.animation_data.drivers:")
+            with writer.indented():
+                writer.new_line(
+                    "driver.driver.expression = driver.driver.expression")
+    writer.new_line()
+
+    writer.add_section("MAIN EXECUTION")
+    writer.new_line("if __name__ == '__main__':")
+    with writer.indented():
+        writer.new_line("register()")
+        writer.new_line("relink_drivers()")
+    writer.new_line()
+    return writer.generated_code
+
+
+# =========================================================================
+# Compilers
+# =========================================================================
+
+class Compiler:
+    """Base Compiler interface"""
+
+    def __init__(self, tree_context):
+        self.tree_context = tree_context
+
+    def compile(self) -> str:
+        raise NotImplementedError
+
+
+class CallbackCompiler(Compiler):
+    """Compiles the Callback nodes"""
+
+    def compile(self) -> str:
+        writer = Writer()
+        writer.add_section("CALLBACKS")
+
+        for node in self.tree_context.unique_nodes("TGR_EX_ND_Callback", key_attr="exec_id"):
+            code = node.executable_string.strip()
+            if code:
+                writer.write_block(code)
+                writer.new_line()
+
+        return writer.generated_code
+
+
+class PropertyGroupCompiler(Compiler):
+    """Compiles the Property Group and Property Group Properties"""
+
+    def compile(self) -> str:
+        writer = Writer()
+        writer.add_section("PROPERTY GROUPS")
+
+        pg_cls_names: list[str] = []
+        pointer_specs: list[str] = []
+
+        for pg_node in self.tree_context.unique_nodes("TGR_PP_ND_PropertyGroup"):
+            cls_name = pg_node.script_class_name
+            prop_attr = pg_node.script_prop_name
+            pg_cls_names.append(cls_name)
+            pointer_specs.append(f"({prop_attr!r}, {cls_name})")
+            writer.new_line(f"class {cls_name}(PropertyGroup):")
+
+            fields = [
+                socket.links[0].from_node
+                for socket in pg_node.inputs
+                if socket.is_linked
+            ]
+
+            with writer.indented():
+                if not fields:
+                    writer.new_line("pass")
+                else:
+                    for field_node in fields:
+                        prop_type = field_node.prop_type
+                        prop_name = field_node.script_prop_name
+                        params = field_node.parameters_as_string()
+                        writer.new_line(
+                            f"{prop_name}: bpy.props.{prop_type}({params})")
+
+            writer.new_line()
+
+        writer.new_line(f"PG_CLASSES = [{', '.join(pg_cls_names)}]")
+        writer.new_line(f"PG_POINTER_SPECS = [{', '.join(pointer_specs)}]")
+
+        return writer.generated_code
+
+
+class OperatorCompiler(Compiler):
+    """Compiles the Operator nodes"""
+
+    def compile(self) -> str:
+        writer = Writer()
+        writer.add_section("OPERATORS")
+
+        op_cls_names: list[str] = []
+        for node in self.tree_context.unique_nodes("TGR_EX_ND_Operator", key_attr="exec_id"):
+            code = node.executable_string.strip()
+            if not code:
+                continue
+            cls_name = node.script_class_name
+            op_cls_names.append(cls_name)
+            writer.write_block(code)
+            writer.new_line()
+
+        writer.new_line(f"OP_CLASSES = [{', '.join(op_cls_names)}]")
+
+        return writer.generated_code
+
+
+class PanelCompiler(Compiler):
+    """Compiles the Panel and Layout nodes"""
+
+    def _sorted_panels(self) -> list[Node]:
+        """Returns the panel nodes sorted by their index and parent order"""
+        raw_panels = sorted(
+            self.tree_context.unique_nodes("TGR_LY_ND_Panel", key_attr="script_class_name"),
+            key=lambda n: n.index
+        )
+        root_panels = [panel for panel in raw_panels if panel.parent == 'NONE']
+        children_panels = [
+            panel for panel in raw_panels if panel.parent != 'NONE']
+
+        ordered_panels = list(root_panels)
+        placed_keys = {panel.name for panel in ordered_panels}
+
+        remaining_children = list(children_panels)
+        while remaining_children:
+            progressed = False
+            for child in list(remaining_children):
+                if child.parent in placed_keys:
+                    ordered_panels.append(child)
+                    placed_keys.add(child.name)
+                    remaining_children.remove(child)
+                    progressed = True
+            if not progressed:
+                ordered_panels.extend(remaining_children)
+                break
+
+        return ordered_panels
+
+    def compile(self) -> str:
+        writer = Writer()
+        writer.add_section("PANELS")
+
+        panel_cls_names: list[str] = []
+        for panel in self._sorted_panels():
+            cls_name = panel.script_class_name
+            panel_cls_names.append(cls_name)
+
+            writer.new_line(f"class {cls_name}(Panel):")
+            with writer.indented():
+                writer.new_line(f"bl_label = {panel.panel_name.strip()!r}")
+                writer.new_line(f"bl_idname = {cls_name!r}")
+                writer.new_line("bl_space_type = 'VIEW_3D'")
+                writer.new_line("bl_region_type = 'UI'")
+                writer.new_line(
+                    f"bl_category = {self.tree_context.tree.name!r}")
+                if panel.script_parent_id:
+                    writer.new_line(
+                        f"bl_parent_id = {panel.script_parent_id!r}")
+                if panel.index > 0:
+                    writer.new_line(f"bl_order = {panel.index}")
+                writer.new_line()
+
+                writer.new_line("def draw(self, context):")
+                with writer.indented():
+                    writer.new_line("layout = self.layout")
+                    writer.new_line()
+                    has_items = False
+                    for socket in panel.inputs:
+                        if socket.is_linked:
+                            self._compile_layout_node(
+                                writer, socket.links[0].from_node, "layout", level=0)
+                            has_items = True
+                    if not has_items:
+                        writer.new_line("pass")
+            writer.new_line()
+
+        writer.write_block(
+            f"PANEL_CLASSES = [\n\t{',\n\t'.join(panel_cls_names)}\n]")
+        return writer.generated_code
+
+    def _compile_layout_node(self, writer: Writer, node: Node | None, parent_layout: str, level: int = 0) -> None:
+        if not node or node.bl_idname == "TGR_LY_ND_Empty":
+            return
+
         match node.bl_idname:
-            case 'TGR_FC_ND_Compare':
-                return self._compile_compare_node(node)
-            case 'TGR_FC_ND_And':
-                return self._compile_and_node(node, socket)
-            case 'TGR_FC_ND_Or':
-                return self._compile_or_node(node, socket)
-            case 'TGR_FC_ND_Not':
-                return self._compile_not_node(node, socket)
-            case 'TGR_LY_ND_BoneCollection':
-                return self._get_bone_collection_condition(node, socket)
+            case "TGR_LY_ND_Row":
+                var = f"row_{level}"
+                writer.new_line(
+                    f"{var} = {parent_layout}.row(align={node.align})")
+                if node.height > 0:
+                    writer.new_line(f"{var}.scale_y = {node.height}")
+                for socket in node.inputs:
+                    if socket.is_linked:
+                        linked_node = socket.links[0].from_node
+                        child_level = level if linked_node.bl_idname != "TGR_LY_ND_Row" else level + 1
+                        self._compile_layout_node(
+                            writer, linked_node, var, child_level)
+
+            case "TGR_LY_ND_Column":
+                var = f"col_{level}"
+                writer.new_line(
+                    f"{var} = {parent_layout}.column(align={node.align})")
+                if node.height > 0:
+                    writer.new_line(f"{var}.scale_y = {node.height}")
+                for socket in node.inputs:
+                    if socket.is_linked:
+                        linked_node = socket.links[0].from_node
+                        child_level = level if linked_node.bl_idname != "TGR_LY_ND_Column" else level + 1
+                        self._compile_layout_node(
+                            writer, linked_node, var, child_level)
+
+            case "TGR_LY_ND_Box":
+                var = f"box_{level}"
+                writer.new_line(f"{var} = {parent_layout}.box()")
+                for socket in node.inputs:
+                    if socket.is_linked:
+                        linked_node = socket.links[0].from_node
+                        child_level = level if linked_node.bl_idname != "TGR_LY_ND_Box" else level + 1
+                        self._compile_layout_node(
+                            writer, linked_node, var, child_level)
+
+            case "TGR_LY_ND_Grid":
+                var = f"grid_{level}"
+                writer.new_line(f"{var} = {parent_layout}.grid_flow(columns={node.columns}, even_columns={node.even_columns}, align={node.align})")
+                for socket in node.inputs:
+                    if socket.is_linked:
+                        linked_node = socket.links[0].from_node
+                        child_level = level if linked_node.bl_idname != "TGR_LY_ND_Grid" else level + 1
+                        self._compile_layout_node(
+                            writer, linked_node, var, child_level)
+
+            case "TGR_LY_ND_Split":
+                if not (node.inputs[0].is_linked and node.inputs[1].is_linked):
+                    return
+
+                var = f"split_{level}"
+                writer.new_line(
+                    f"{var} = {parent_layout}.split(factor={node.factor})")
+                writer.new_line(f"{var}_left = {var}.column()")
+                writer.new_line(f"{var}_right = {var}.column()")
+                linked_node_left = node.inputs[0].links[0].from_node
+                linked_node_right = node.inputs[1].links[0].from_node
+
+                left_level = level if linked_node_left.bl_idname != "TGR_LY_ND_Split" else level + 1
+                self._compile_layout_node(
+                    writer, linked_node_left, f"{var}_left", left_level)
+
+                right_level = level if linked_node_right.bl_idname != "TGR_LY_ND_Split" else level + 1
+                self._compile_layout_node(
+                    writer, linked_node_right, f"{var}_right", right_level)
+
+            case "TGR_FC_ND_If":
+                self._compile_if(writer, node, parent_layout, level)
+
+            case "TGR_LY_ND_BoneCollection":
+                coll = node.collection_name
+                text = node.alias if node.use_alias else coll
+                if node.use_visibility:
+                    writer.new_line(
+                        f"{parent_layout}.prop(GP.ARMATURE.data.collections_all[{coll!r}], 'is_visible', text={text!r}, toggle=True)")
+                if node.use_solo:
+                    writer.new_line(
+                        f"{parent_layout}.prop(GP.ARMATURE.data.collections_all[{coll!r}], 'is_solo', "
+                        f"text='', toggle=True, icon='SOLO_ON' if GP.ARMATURE.data.collections_all[{coll!r}].is_solo else 'SOLO_OFF')"
+                    )
+
+            case "TGR_LY_ND_Separator":
+                writer.new_line(f"{parent_layout}.separator()")
+
+            case "TGR_LY_ND_Label":
+                icon_code = f", icon={node.icon!r}" if node.use_icon else ""
+                text_expr = self._resolve_socket_expr(node.inputs[0])
+                writer.new_line(
+                    f"{parent_layout}.label(text=str({text_expr}){icon_code})")
+
+            case "TGR_LY_ND_Prop":
+                self._compile_layout_prop(writer, node, parent_layout)
+
+            case "TGR_LY_ND_Operator":
+                self._compile_layout_operator(writer, node, parent_layout)
+
+    def _compile_layout_prop(self, writer: Writer, prop_layout_node: Node, parent_layout: str) -> None:
+        prop_socket = prop_layout_node.inputs.get("Prop")
+        if not prop_socket or not prop_socket.is_linked:
+            return
+
+        src_node = prop_socket.links[0].from_node
+        owner_data_path = ""
+        prop_id = ""
+
+        if src_node.bl_idname == "TGR_PF_ND_Get_Property":
+            field_node = src_node.current_node
+            if not field_node or not field_node.outputs[0].is_linked:
+                return
+            pg_node = next(
+                (
+                    link.to_node for link in field_node.outputs[0].links
+                    if link.to_node.bl_idname == "TGR_PP_ND_PropertyGroup"
+                ),
+                None,
+            )
+
+            if not pg_node:
+                return
+
+            pg_attr = pg_node.script_prop_name
+            prop_id = field_node.script_prop_name
+            owner_data_path = f"GP.ARMATURE.{pg_attr}"
+
+        elif src_node.bl_idname == "TGR_LY_ND_CustomProp":
+            if not src_node.target or not src_node.property_name:
+                return
+
+            prop_id = f'["{src_node.property_name}"]'
+
+            if src_node.target.type == 'ARMATURE' and src_node.subtarget:
+                owner_data_path = f"bpy.data.objects[{src_node.target.name!r}].pose.bones[{src_node.subtarget!r}]"
+            else:
+                owner_data_path = f"bpy.data.objects[{src_node.target.name!r}]"
+
+        else:
+            return
+
+        text_socket = prop_layout_node.inputs.get("Text")
+        if text_socket and text_socket.is_linked:
+            text_arg = f"str({self._resolve_socket_expr(text_socket)})"
+        else:
+            text_arg = repr(text_socket.default_value if text_socket else "")
+
+        kwargs = [f"text={text_arg}"]
+        for socket in prop_layout_node.inputs[2:]:
+            kw = socket.name.replace(" ", "_").lower()
+            kwargs.append(f"{kw}={self._resolve_socket_expr(socket)}")
+
+        writer.new_line(
+            f"{parent_layout}.prop({owner_data_path}, {prop_id!r}, {', '.join(kwargs)})")
+    
+    def _compile_layout_operator(
+        self,
+        writer: Writer,
+        op_layout_node: Node,
+        parent_layout: str,
+    ) -> None:
+        op_socket = op_layout_node.inputs.get("Operator")
+        if not op_socket or not op_socket.is_linked:
+            return
+        
+        op_node = op_socket.links[0].from_node
+        if op_node.bl_idname != "TGR_EX_ND_Operator" or not op_node.exec_name.strip():
+            return
+        
+        op_idname = f"tgr.{clean_name(op_node.exec_name).lower()}"
+        kwargs: list[str] = []
+        
+        text_socket = op_layout_node.inputs.get("Text")
+        if text_socket:
+            if text_socket.is_linked:
+                kwargs.append(f"text=str({self._resolve_socket_expr(text_socket)})")
+            else:
+                kwargs.append(f"text={text_socket.default_value!r}")
+        
+        if op_layout_node.use_icon:
+            kwargs.append(f"icon={op_layout_node.icon!r}")
+        
+        depress_socket = op_layout_node.inputs.get("Depress")
+        if depress_socket and (depress_socket.is_linked or depress_socket.default_value):
+            kwargs.append(f"depress=bool({self._resolve_socket_expr(depress_socket)})")
+        
+        emboss_socket = op_layout_node.inputs.get("Emboss")
+        if emboss_socket and (emboss_socket.is_linked or not emboss_socket.default_value):
+            kwargs.append(f"emboss=bool({self._resolve_socket_expr(emboss_socket)})")
+            
+        kw_string = (", " + ", ".join(kwargs)) if kwargs else ""
+        writer.new_line(f"{parent_layout}.operator({op_idname!r}{kw_string})")
+
+    def _resolve_socket_expr(self, socket: NodeSocket) -> str:
+        """Resolves either a linked value/property node or the socket's default value"""
+        if socket.is_linked:
+            link = socket.links[0]
+            return self._eval_value_node(link.from_node, link.from_socket)
+        value = getattr(socket, "default_value", None)
+        if hasattr(value, "__len__") and not isinstance(value, str):
+            return repr(tuple(value))
+        return repr(value)
+
+    def _eval_value_node(self, node: Node, socket: NodeSocket | None = None) -> str:
+        socket_name = socket.name if socket else ""
+        
+        match node.bl_idname:
+            case (
+                "TGR_VL_ND_Float"
+                | "TGR_VL_ND_Int"
+                | "TGR_VL_ND_String"
+                | "TGR_VL_ND_Bool"
+            ):
+                return repr(node.default_value)
+
+            case "TGR_VL_ND_Float_Vector" | "TGR_VL_ND_Int_Vector" | "TGR_VL_ND_Color":
+                return repr(tuple(node.default_value))
+
+            case "TGR_PF_ND_Get_Property":
+                field_node = node.current_node
+                if not field_node:
+                    return "''" if socket_name == "Name" else "None"
+                
+                if socket_name == "Name":
+                    return repr(field_node.name)
+                
+                if not field_node.outputs[0].is_linked:
+                    return "None"
+                
+                pg_node = next(
+                    (
+                        link.to_node for link in field_node.outputs[0].links
+                        if link.to_node.bl_idname == "TGR_PP_ND_PropertyGroup"
+                    ),
+                    None,
+                )
+                if not pg_node:
+                    return "None"
+
+                pg_attr = pg_node.script_prop_name
+                prop_id = field_node.script_prop_name
+                owner_data_path = f"GP.ARMATURE.{pg_attr}"
+                return f"{owner_data_path}.{prop_id}"
+
+            case "TGR_LY_ND_CustomProp":
+                if socket_name == "Name":
+                    return repr(node.property_name or "")
+                
+                if not node.target:
+                    return "None"
+                if node.target.type == 'ARMATURE' and node.subtarget:
+                    return f"bpy.data.objects[{node.target.name!r}].pose.bones[{node.subtarget!r}][{node.property_name!r}]"
+                return f"bpy.data.objects[{node.target.name!r}][{node.property_name!r}]"
+            
+            case "TGR_EX_ND_Operator":
+                if socket_name != "Name" and socket_name != "Label":
+                    return "None"
+                
+                if socket_name == "Name":
+                    return repr(node.exec_name)
+                if socket_name == "Label":
+                    return repr(node.exec_label)
+
             case _:
-                print(f"[TGR COMPILE AND] Unsupported node type: {node.bl_idname}")
+                return "None"
+
+    def _eval_condition(self, node: Node, socket: NodeSocket) -> str | None:
+        match node.bl_idname:
+            case "TGR_FC_ND_Compare":
+                if not (node.inputs[0].is_linked and node.inputs[1].is_linked):
+                    return None
+
+                link_a = node.inputs[0].links[0]
+                link_b = node.inputs[1].links[0]
+                value_a = self._eval_value_node(link_a.from_node, link_a.from_socket)
+                value_b = self._eval_value_node(link_b.from_node, link_b.from_socket)
+
+                ops = {
+                    'EQUAL': '==', 'NOT_EQUAL': '!=',
+                    'LESS': '<', 'GREATER': '>',
+                    'LESS_EQUAL': '<=', 'GREATER_EQUAL': '>=',
+                }
+
+                if node.operation in ops:
+                    return f"{value_a} {ops[node.operation]} {value_b}"
+                if node.operation == 'EXPRESSION':
+                    return f"({node.expression.replace('A', value_a).replace('B', value_b)})"
                 return None
 
-    def _compile_and_node(self, and_node: Node, socket: NodeSocket) -> str:
-        """Compile AND nodes into Python code"""
-        node_a = and_node.inputs[0].links[0].from_node if and_node.inputs[0].is_linked else None
-        node_b = and_node.inputs[1].links[0].from_node if and_node.inputs[1].is_linked else None
+            case "TGR_FC_ND_And" | "TGR_FC_ND_Or":
+                kw = "and" if node.bl_idname == "TGR_FC_ND_And" else "or"
+                if not (node.inputs[0].is_linked and node.inputs[1].is_linked):
+                    return None
+                link_a, link_b = node.inputs[0].links[0], node.inputs[1].links[0]
+                condition_a = self._eval_condition(
+                    link_a.from_node, link_a.from_socket)
+                condition_b = self._eval_condition(
+                    link_b.from_node, link_b.from_socket)
+                return f"({condition_a} {kw} ({condition_b}))" if (condition_a and condition_b) else None
 
-        if not node_a or not node_b:
-            print("[TGR COMPILE AND] Both input nodes must be connected")
-            return
+            case "TGR_FC_ND_Not":
+                if not node.inputs[0].is_linked:
+                    return None
+                link = node.inputs[0].links[0]
+                condition_a = self._eval_condition(
+                    link.from_node, link.from_socket)
+                return f"not ({condition_a})" if condition_a else None
 
-        socket_a = and_node.inputs[0].links[0].from_socket
-        socket_b = and_node.inputs[1].links[0].from_socket
+            case "TGR_LY_ND_BoneCollection":
+                if socket.name == "Is Visible":
+                    return f"GP.collections_all[{node.collection_name!r}].is_visible"
+                if socket.name == "Is Solo":
+                    return f"GP.collections_all[{node.collection_name!r}].is_solo"
 
-        condition_a = self._get_condition(node_a, socket_a)
-        condition_b = self._get_condition(node_b, socket_b)
+            case "TGR_VL_ND_Bool":
+                return repr(bool(node.default_value))
 
-        return f"({condition_a}) and ({condition_b})"
+            case _:
+                return None
 
-
-    def _compile_or_node(self, or_node: Node, socket: NodeSocket) -> str:
-        """Compile OR nodes into Python code"""
-        node_a = or_node.inputs[0].links[0].from_node if or_node.inputs[0].is_linked else None
-        node_b = or_node.inputs[1].links[0].from_node if or_node.inputs[1].is_linked else None
-
-        if not node_a or not node_b:
-            print("[TGR COMPILE OR] Both input nodes must be connected")
-            return
-
-        socket_a = or_node.inputs[0].links[0].from_socket
-        socket_b = or_node.inputs[1].links[0].from_socket
-
-        condition_a = self._get_condition(node_a, socket_a)
-        condition_b = self._get_condition(node_b, socket_b)
-
-        return f"({condition_a}) or ({condition_b})"
-
-
-    def _compile_not_node(self, not_node: Node, socket: NodeSocket) -> str:
-        """Compile NOT nodes into Python code"""
-        input_node = not_node.inputs[0].links[0].from_node if not_node.inputs[0].is_linked else None
-
-        if not input_node:
-            print("[TGR COMPILE NOT] Input node must be connected")
-            return
-
-        socket = not_node.inputs[0].links[0].from_socket
-
-        condition = self._get_condition(input_node, socket)
-
-        return f"not ({condition})"
-        
-
-    def _compile_if(self, if_node: Node, parent_layout, level=0):
-        """Compile if nodes into Python code"""
+    def _compile_if(self, writer: Writer, if_node: Node, parent_layout: str, level: int = 0) -> None:
         true_node = if_node.inputs[1].links[0].from_node if if_node.inputs[1].is_linked else None
         false_node = if_node.inputs[2].links[0].from_node if if_node.inputs[2].is_linked else None
-        if if_node.inputs[0].is_linked:
-            condition_node = if_node.inputs[0].links[0].from_node
-            if condition_node.bl_idname == 'TGR_FC_ND_Compare':
-                self._compile_compare_node(condition_node)
-                self._compile_layout_nodes(layout_node=true_node, parent_layout=parent_layout, level=level)
-                self.indent_level -= 1
-                self._new_line("else:")
-                self.indent_level += 1
-                self._compile_layout_nodes(layout_node=false_node, parent_layout=parent_layout, level=level)
-                self.indent_level -= 1
-            elif condition_node.bl_idname == 'TGR_LY_ND_BoneCollection':
-                vis_condition = ""
-                solo_condition = ""
-                # Check which output is connected to the if node's input
-                for socket in condition_node.outputs:
-                    if not socket.is_linked:
-                        continue
-                    if socket.links[0].to_socket == if_node.inputs[0]:
-                        if socket.name == "Is Visible":
-                            vis_condition = f"ARMATURE.data.collections_all['{condition_node.collection_name}'].is_visible"
-                        elif socket.name == "Is Solo":
-                            solo_condition = f"ARMATURE.data.collections_all['{condition_node.collection_name}'].is_solo"
 
-                if vis_condition:
-                    condition = vis_condition
-                elif solo_condition:
-                    condition = solo_condition
-                else:
-                    # TODO: Show connection error
-                    print("[TGR COMPILE IF] No valid output connected to the if node's input")
-                    return
-                
-                self._new_line(f"if {condition}:")
-                self.indent_level += 1
-                if true_node and true_node.bl_idname != 'TGR_LY_ND_Empty':
-                    self._compile_layout_nodes(layout_node=true_node, parent_layout=parent_layout, level=level)
-                else:
-                    self._new_line("pass")
-                self.indent_level -= 1
-                self._new_line("else:")
-                self.indent_level += 1
-                if false_node and false_node.bl_idname != 'TGR_LY_ND_Empty':
-                    self._compile_layout_nodes(layout_node=false_node, parent_layout=parent_layout, level=level)
-                else:
-                    self._new_line("pass")
-                self.indent_level -= 1
+        if not if_node.inputs[0].is_linked:
+            branch = true_node if if_node.default_condition else false_node
+            self._compile_layout_node(writer, branch, parent_layout, level)
+            return
 
-            elif condition_node.bl_idname in ['TGR_FC_ND_And', 'TGR_FC_ND_Or', 'TGR_FC_ND_Not']:
-                condition = self._get_condition(condition_node, condition_node.outputs[0])
-                self._new_line(f"if {condition}:")
-                self.indent_level += 1
-                if true_node and true_node.bl_idname != 'TGR_LY_ND_Empty':
-                    self._compile_layout_nodes(layout_node=true_node, parent_layout=parent_layout, level=level)
-                else:
-                    self._new_line("pass")
-                self.indent_level -= 1
-                self._new_line("else:")
-                self.indent_level += 1
-                if false_node and false_node.bl_idname != 'TGR_LY_ND_Empty':
-                    self._compile_layout_nodes(layout_node=false_node, parent_layout=parent_layout, level=level)
-                else:
-                    self._new_line("pass")
-                self.indent_level -= 1
+        cond_link = if_node.inputs[0].links[0]
+        condition = self._eval_condition(
+            cond_link.from_node, cond_link.from_socket)
+        if not condition:
+            return
 
-        else:
-            if if_node.inputs[0].default_value:
-                if not true_node:
-                    return
-                match true_node.outputs[0].bl_idname:
-                    case 'TGR_SKT_Layout':
-                        self._compile_layout_nodes(true_node, parent_layout, level)
+        writer.new_line(f"if {condition}:")
+        with writer.indented():
+            if true_node and true_node.bl_idname != "TGR_LY_ND_Empty":
+                self._compile_layout_node(
+                    writer, true_node, parent_layout, level)
             else:
-                if not false_node:
-                    return
-                match false_node.outputs[0].bl_idname:
-                    case 'TGR_SKT_Layout':
-                        self._compile_layout_nodes(false_node, parent_layout, level)
+                writer.new_line("pass")
 
-    def _compile_float_data_node(self, float_node: Node) -> float:
-        """Compile float data nodes into Python code"""
-        if float_node.is_data:
-            name = float_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()
-            update_text = ""
-            if float_node.inputs[0].is_linked:
-                update_node = float_node.inputs[0].links[0].from_node
-                update_text = f", update=tgr_{update_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()}"
-            self._new_line(f"{name}: bpy.props.FloatProperty(name='{float_node.name}', default={float_node.default_value}, min={float_node.min_value}, max={float_node.max_value}, description='{float_node.description}'{update_text})")
-        return float_node.default_value
+        if false_node and false_node.bl_idname != "TGR_LY_ND_Empty":
+            writer.new_line("else:")
+            with writer.indented():
+                self._compile_layout_node(
+                    writer, false_node, parent_layout, level)
 
-    def _compile_integer_data_node(self, integer_node: Node) -> int:
-        """Compile integer data nodes into Python code"""
-        if integer_node.is_data:
-            name = integer_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()
-            update_text = ""
-            if integer_node.inputs[0].is_linked:
-                update_node = integer_node.inputs[0].links[0].from_node
-                update_text = f", update=tgr_{update_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()}"
-            self._new_line(f"{name}: bpy.props.IntProperty(name='{integer_node.name}', default={integer_node.default_value}, min={integer_node.min_value}, max={integer_node.max_value}, description='{integer_node.description}'{update_text})")
+# =========================================================================
+# Assembler, Runtime Manager and Orchestrator
+# =========================================================================
+
+
+class Assembler:
+    """Assembles all generated codes into a text data block"""
+
+    def __init__(self, tree_context):
+        self.tree_context = tree_context
+
+    def assemble(self, sections: dict[str, str]) -> str:
+        writer = Writer()
+
+        # Boilerplate
+        writer.write_block(boilerplate_get(self.tree_context))
+        writer.new_line()
+
+        for section_name in VALID_SECTIONS:
+            if section_name in sections and sections[section_name]:
+                writer.write_block(sections[section_name])
+                writer.new_line()
+
+        writer.write_block(footer_get())
+        return writer.generated_code
+
+
+class RuntimeManager:
+    """Executes ONLY dirty section code strings in a persistent namespace"""
+
+    def __init__(self, script_name: str):
+        self.script_name = script_name
+        self.state = TGR_RUNTIME_STATE.setdefault(
+            script_name,
+            {
+                "namespace": {
+                    "__name__": "__tgr_runtime__",
+                    "__file__": script_name,
+                    "__builtins__": __builtins__,
+                },
+                "initialized_globals": False,
+                "pg_classes": [],
+                "pg_pointers": [],
+                "op_classes": [],
+                "panel_classes": [],
+            },
+        )
+
+    def execute_dirty_sections(
+            self,
+            tree_context: CompilerContext,
+            sections: dict[str, str],
+            dirty_sections: set[str]
+    ) -> bool:
+        namespace = self.state["namespace"]
         
-        return integer_node.default_value
-
-    def _compile_string_data_node(self, string_node: Node) -> str:
-        """Compile string data nodes into Python code"""
-        if string_node.is_data:
-            name = string_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()
-            update_text = ""
-            if string_node.inputs[0].is_linked:
-                update_node = string_node.inputs[0].links[0].from_node
-                update_text = f", update=tgr_{update_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()}"
-            self._new_line(f"{name}: bpy.props.StringProperty(name='{string_node.name}', default='{string_node.default_value}', description='{string_node.description}'{update_text})")
+        try:
+            # Ensure imports and GP exists in the shared namespace
+            if (not self.state["initialized_globals"] or
+                namespace.get("GP", None) is None or
+                namespace["GP"].ARMATURE_NAME != tree_context.armature.name):
+                exec(boilerplate_get(tree_context), namespace)
+                self.state["initialized_globals"] = True
             
-        return string_node.default_value
-
-    def _compile_bool_data_node(self, bool_node: Node) -> bool:
-        """Compile boolean data nodes into Python code"""
-        if bool_node.is_data:
-            name = bool_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()
-            update_text = ""
-            if bool_node.inputs[0].is_linked:
-                update_node = bool_node.inputs[0].links[0].from_node
-                update_text = f", update=tgr_{update_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()}"
-            self._new_line(f"{name}: bpy.props.BoolProperty(name='{bool_node.name}', default={bool_node.default_value}, description='{bool_node.description}'{update_text})")
+            # Hot-swapped callbacks
+            if "callbacks" in dirty_sections:
+                exec(sections["callbacks"], namespace)
+            
+            # Property groups only re-registered when dirty
+            if "property_groups" in dirty_sections:
+                self._unregister_property_groups()
+                exec(sections["property_groups"], namespace)
+                self._register_property_groups(namespace)
+                self._relink_drivers(namespace)
+            
+            # Operators only re-registered when dirty
+            if "operators" in dirty_sections:
+                self._unregister_classes("op_classes")
+                exec(sections["operators"], namespace)
+                self._register_classes("op_classes",
+                                       namespace.get("OP_CLASSES", []))
+            
+            # Panels only re-registered when dirty
+            if "panels" in dirty_sections:
+                self._unregister_classes("panel_classes")
+                exec(sections["panels"], namespace)
+                self._register_classes("panel_classes",
+                                       namespace.get("PANEL_CLASSES", []))
+            
+            self._redraw_viewports()
+            return True
         
-        return bool_node.default_value
-
-    def _compile_vector_data_node(self, vector_node: Node) -> tuple[float]:
-        """Compile vector data nodes into Python code"""
-        if vector_node.is_data:
-            name = vector_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()
-            update_text = ""
-            if vector_node.inputs[0].is_linked:
-                update_node = vector_node.inputs[0].links[0].from_node
-                update_text = f", update=tgr_{update_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()}"
-            self._new_line(f"{name}: bpy.props.FloatVectorProperty(name='{vector_node.name}', default={vector_node.default_value[0], vector_node.default_value[1], vector_node.default_value[2]}, min={vector_node.min_value}, max={vector_node.max_value}, description='{vector_node.description}'{update_text})")
+        except Exception as err:
+            traceback.print_exc()
+            print(f"[TGR Runtime Error] ({dirty_sections}): {err}")
+            return False
         
-        return vector_node.default_value[0], vector_node.default_value[1], vector_node.default_value[2] 
-
-    def _compile_color_data_node(self, color_node: Node) -> tuple[float]:
-        """Compile vector data nodes into Python code"""
-        if color_node.is_data:
-            name = color_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()
-            update_text = ""
-            if color_node.inputs[0].is_linked:
-                update_node = color_node.inputs[0].links[0].from_node
-                update_text = f", update=tgr_{update_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()}"
-            self._new_line(f"{name}: bpy.props.FloatVectorProperty(name='{color_node.name}', default={color_node.default_value[0], color_node.default_value[1], color_node.default_value[2]}, description='{color_node.description}'{update_text})")
+    def _register_property_groups(self, namespace: dict) -> None:
+        pg_classes = list(namespace.get("PG_CLASSES", []))
+        for cls in pg_classes:
+            bpy.utils.register_class(cls)
+        self.state["pg_classes"] = pg_classes
         
-        return color_node.default_value[0], color_node.default_value[1], color_node.default_value[2]
-
-    def _compile_enum_item_data_node(self, item_node: Node) -> tuple[str]:
-        """Compile enum items into tuple of strings"""
-        return item_node.name.upper(), item_node.name, item_node.description
-
-    def _compile_enum_data_node(self, enum_node: Node):
-        """Compile enum nodes into Python code"""
-
-        if len(enum_node.inputs) <= 2 and not enum_node.inputs[0].is_linked:
-            return
-        
-        name = enum_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()
-        items = []
-        for item in enum_node.inputs:
-            if item.is_linked:
-                item_node = item.links[0].from_node
-                items.append(self._compile_enum_item_data_node(item_node))
-
-        update_text = ""
-        if enum_node.inputs[0].is_linked:
-            update_node = enum_node.inputs[0].links[0].from_node
-            update_text = f", update=tgr_{update_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()}"
-        self._new_line(f"{name}: bpy.props.EnumProperty(name='{enum_node.name}', items={items}, default='{items[0][0]}'{update_text})")
-
-    def _compile_object_data_node(self, object_node: Node):
-        """Compile object nodes into Python code"""
-
-        name = object_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()
-        update_text = ""
-        if object_node.inputs[0].is_linked:
-            update_node = object_node.inputs[0].links[0].from_node
-            update_text = f", update=tgr_{update_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()}"
-        self._new_line(f"{name} = bpy.props.PointerProperty(name='{object_node.name}'{update_text})")
-
-    def _compile_property_group_nodes(self, property_group_node: Node):
-        """Compile property group nodes into Python code"""
-        match property_group_node.bl_idname:
-            case 'TGR_ND_Float':
-                self._compile_float_data_node(property_group_node)
-            case 'TGR_ND_Integer':
-                self._compile_integer_data_node(property_group_node)
-            case 'TGR_ND_String':
-                self._compile_string_data_node(property_group_node)
-            case 'TGR_ND_Boolean':
-                self._compile_bool_data_node(property_group_node)
-            case 'TGR_ND_Vector':
-                self._compile_vector_data_node(property_group_node)
-            case 'TGR_ND_Color':
-                self._compile_color_data_node(property_group_node)
-            case 'TGR_ND_Enum':
-                self._compile_enum_data_node(property_group_node)
-            case 'TGR_ND_Object':
-                self._compile_object_data_node(property_group_node)
-
-    def _compile_property_groups(self):
-        """Compile property group nodes into Python code"""
-        for node in self.property_group_nodes:
-            self._new_line(f"class TGR_PG_{node.name.replace(' ', '_')}(PropertyGroup):")
-            self.indent_level += 1
-            one_linked = False
-            for input_socket in node.inputs:
-                if input_socket.is_linked:
-                    one_linked = True
-                    break
-            if not one_linked:
-                self._new_line(f"# No properties defined for this property group")
-                self._new_line("pass")
-                self.indent_level -= 1
-                continue
-
-            for input_socket in node.inputs:
-                if input_socket.is_linked:
-                    input_node = input_socket.links[0].from_node
-                    self._compile_property_group_nodes(input_node)
-            self.indent_level -= 1
-            self._new_line("")
-            self._new_line("")
-
-    def _compile_callbacks(self):
-        """Compile callback functions into Python code"""
-        for node in self.callback_nodes:
-            self._new_line(node.executable_string)
-            self._new_line("")
-
-    def _compile_operators(self):
-        """Compile operator nodes into Python code"""
-        for node in self.operator_nodes:
-            self._new_line(node.executable_string)
-            self._new_line("")
-
-    def _compile_layout_nodes(self, layout_node: Node, parent_layout, level=0):
-        """Compile layout nodes into Python code"""
-        if not layout_node:
-            return
-        match layout_node.bl_idname:
-            case "TGR_LY_ND_Row":
-                self._compile_row(layout_node, parent_layout=parent_layout, level=level)
-            case "TGR_LY_ND_Column":
-                self._compile_column(layout_node, parent_layout=parent_layout, level=level)
-            case "TGR_LY_ND_BoneCollection":
-                self._compile_bone_collection(layout_node, parent_layout=parent_layout, visibility=layout_node.use_visibility, solo=layout_node.use_solo)
-            case "TGR_LY_ND_Separator":
-                self._compile_separator(layout_node, parent_layout=parent_layout)
-            case "TGR_LY_ND_Label":
-                self._compile_label(layout_node, parent_layout=parent_layout)
-            case "TGR_LY_ND_CustomProp":
-                self._compile_custom_prop(layout_node, parent_layout=parent_layout)
-            case "TGR_LY_ND_Box":
-                self._compile_box(layout_node, parent_layout=parent_layout, level=level)
-            case "TGR_FC_ND_If":
-                self._compile_if(layout_node, parent_layout=parent_layout, level=level)
-            case "TGR_LY_ND_Split":
-                self._compile_split(layout_node, parent_layout=parent_layout, level=level)
-            case "TGR_LY_ND_Grid":
-                self._compile_grid(layout_node, parent_layout=parent_layout, level=level)
-            case "TGR_LY_ND_Prop":
-                self._compile_pg_property(layout_node, parent_layout=parent_layout)
-
-    def _compile_row(self, row_node: Node, parent_layout, level=0):
-        """Compile row nodes into Python code"""
-        self._new_line(f"row_{level} = {parent_layout}.row(align={row_node.align})")
-        if row_node.height > 0:
-            self._new_line(f"row_{level}.scale_y = {row_node.height}")
-        for input_socket in row_node.inputs:
-            if input_socket.is_linked:
-                input_node = input_socket.links[0].from_node
-                self._compile_layout_nodes(input_node, parent_layout=f"row_{level}", level=level + 1)
-
-    def _compile_bone_collection(self, bone_collection_node: Node, parent_layout, visibility=True, solo=False):
-        """Compile bone collection nodes into Python code"""
-        text = bone_collection_node.alias if bone_collection_node.use_alias else bone_collection_node.collection_name
-        if visibility:
-            self._new_line(f"{parent_layout}.prop(ARMATURE.data.collections_all['{bone_collection_node.collection_name}'], 'is_visible', text='{text}', toggle=True)")
-        if solo:
-            self._new_line(f"{parent_layout}.prop(ARMATURE.data.collections_all['{bone_collection_node.collection_name}'],"
-                           f" 'is_solo', text='', toggle=True, icon='SOLO_ON' if ARMATURE.data.collections_all['{bone_collection_node.collection_name}'].is_solo else 'SOLO_OFF')")
-
-    def _compile_separator(self, separator_node: Node, parent_layout):
-        """Compile separator nodes into Python code"""
-        self._new_line(f"{parent_layout}.separator()")
+        pointers = []
+        for prop_name, pg_cls in namespace.get("PG_POINTER_SPECS", []):
+            setattr(bpy.types.Object, prop_name, bpy.props.PointerProperty(type=pg_cls))
+            pointers.append(prop_name)
+        self.state["pg_pointers"] = pointers
     
-    def _compile_label(self, label_node: Node, parent_layout):
-        """Compile label nodes into Python code"""
-        icon_code = ""
-        if label_node.use_icon:
-            icon_code = f", icon='{label_node.icon}'"
-        if label_node.inputs[0].is_linked and label_node.inputs[0].links[0].from_node.bl_idname == "TGR_ND_String":
-            input_node = label_node.inputs[0].links[0].from_node
-            self._new_line(f"{parent_layout}.label(text='{input_node.text}'{icon_code})")
-        else:
-            text = label_node.inputs[0].default_value
-            self._new_line(f"{parent_layout}.label(text='{text}'{icon_code})")
-
-    def _compile_custom_prop(self, custom_prop_node: Node, parent_layout):
-        """Compile custom property nodes into Python code"""
-        text = custom_prop_node.alias
-        if custom_prop_node.target.type == 'ARMATURE' and custom_prop_node.subtarget:
-            self._new_line(f"{parent_layout}.prop(bpy.data.objects['{custom_prop_node.target.name}'].pose.bones['{custom_prop_node.subtarget}'], "
-                           f"'[\"{custom_prop_node.property_name}\"]', text='{text}'"
-                           f"{", slider=True" if custom_prop_node.use_slider else ""}"
-                           ")")
-        else:
-            self._new_line(f"{parent_layout}.prop(bpy.data.objects['{custom_prop_node.target.name}'], '[\"{custom_prop_node.property_name}\"]', text='{text}')")
-
-    def _compile_column(self, column_node: Node, parent_layout, level=0):
-        """Compile column nodes into Python code"""
-        self._new_line(f"col_{level} = {parent_layout}.column(align={column_node.align})")
-        if column_node.height > 0:
-            self._new_line(f"col_{level}.scale_y = {column_node.height}")
-        for input_socket in column_node.inputs:
-            if input_socket.is_linked:
-                input_node = input_socket.links[0].from_node
-                self._compile_layout_nodes(input_node, parent_layout=f"col_{level}", level=level + 1)
-
-    def _compile_box(self, box_node: Node, parent_layout, level=0):
-        """Compile box nodes into Python code"""
-        self._new_line(f"box_{level} = {parent_layout}.box()")
-        for input_socket in box_node.inputs:
-            if input_socket.is_linked:
-                input_node = input_socket.links[0].from_node
-                self._compile_layout_nodes(input_node, parent_layout=f"box_{level}", level=level + 1)
-
-    def _compile_grid(self, grid_node: Node, parent_layout, level=0):
-        """Compile grid nodes into Python code"""
-        self._new_line(f"grid_{level} = {parent_layout}.grid_flow(columns={grid_node.columns}, even_columns={grid_node.even_columns}, align={grid_node.align})")
-        for input_socket in grid_node.inputs:
-            if input_socket.is_linked:
-                input_node = input_socket.links[0].from_node
-                self._compile_layout_nodes(input_node, parent_layout=f"grid_{level}", level=level + 1)
-
-    def _compile_split(self, split_node: Node, parent_layout, level=0):
-        """Compile split nodes into Python code"""
-        if not split_node.inputs[0].is_linked or not split_node.inputs[1].is_linked:
-            print("[TGR COMPILE SPLIT] Both input nodes must be connected")
-            return
-        left_node = split_node.inputs[0].links[0].from_node
-        right_node = split_node.inputs[1].links[0].from_node
-        self._new_line(f"split_{level} = {parent_layout}.split(factor={split_node.factor})")
-        self._new_line(f"split_{level}_left = split_{level}.column()")
-        self._new_line(f"split_{level}_right = split_{level}.column()")
-        self._compile_layout_nodes(left_node, parent_layout=f"split_{level}_left", level=level)
-        self._compile_layout_nodes(right_node, parent_layout=f"split_{level}_right", level=level)
-
-    def _compile_pg_property(self, prop_node: Node, parent_layout):
-        """Compile PG Property nodes into Python code"""
-        real_prop_node = prop_node.current_node
-        if not real_prop_node:
-            print(f"[TGR COMPILE PG PROPERTY] No property node connected to {prop_node.name}")
-            return
-        prop_name = real_prop_node.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()
-        prop_group = real_prop_node.outputs[0].links[0].to_node
-        group_name = prop_group.name.replace(' ', '_').replace('-', '_').replace('.', '_').lower()
-        target_name = prop_group.target.name
-        bone_name = prop_group.bone
-        line = ""
-
-        if not prop_group.bone:
-            line = f"{parent_layout}.prop(bpy.data.objects['{target_name}'].{group_name}, '{prop_name}', text='{prop_node.alias}'"
-        else:
-            line = f"{parent_layout}.prop(bpy.data.objects['{target_name}'].pose.bones['{bone_name}'].{group_name}, '{prop_name}', text='{prop_node.alias}'"
-
-        for key, value in prop_node.prop_values.items():
-            if key == "name":
-                continue
-            line += f", {key}="
-            if type(value) != str:
-                line += f"{value}"
-            else:
-                line += f"'{value}'"
-
-        line += ")"
-
-        self._new_line(line)
-
-    def _compile_layout(self, panel: Node):
-        """Compile layout nodes into Python code"""
-        self._new_line("def draw(self, context):")
-        self.indent_level += 1
-        self._new_line("layout = self.layout")
-        self._new_line("")
-
-        for input_socket in panel.inputs:
-            if input_socket.is_linked:
-                input_node = input_socket.links[0].from_node
-                self._compile_layout_nodes(input_node, parent_layout="layout", level=0)
-
-        self.indent_level -= 1
-
-    def _compile_panels(self):
-        """Compile panel nodes into Python code"""
-
-        # Simplified version for fast iteration. In a full implementation, this would handle layout nodes and their properties.
-        for panel in self.panel_nodes:
-            self._new_line(f"class TGR_PT_{panel.name.replace(' ', '_')}(Panel):")
-            self.indent_level += 1
-            self._new_line(f"bl_label = '{panel.name}'")
-            self._new_line(f"bl_idname = 'TGR_PT_{panel.name.replace(' ', '_')}'")
-            self._new_line(f"bl_space_type = 'VIEW_3D'")
-            self._new_line(f"bl_region_type = 'UI'")
-            self._new_line(f"bl_category = '{self.layout_tree.name}'")
-            if panel.parent != 'NONE':
-                self._new_line(f"bl_parent_id = 'TGR_PT_{panel.parent.replace(' ', '_')}'")
-            self._new_line("")
-            self._compile_layout(panel)
-            self.indent_level -= 1
-            self._new_line("")
-            self._new_line("")
-
-    def _register_classes(self):
-        """Generate the register function for the generated classes"""
-        self._new_line("def register():")
-        self.indent_level += 1
-        self._new_line("for cls in CLASSES:")
-        self.indent_level += 1
-        self._new_line("bpy.utils.register_class(cls)")
-        self.indent_level -= 1
-        self._new_line("")
-        for node in self.property_group_nodes:
-            if not node.target:
-                continue
-            if not node.bone:
-                self._new_line(f"# Add property group to the {node.target.name} object")
-                self._new_line(f"bpy.types.Object.{node.name.replace(' ', '_').lower()} = bpy.props.PointerProperty(type=TGR_PG_{node.name.replace(' ', '_')})")
-            else:
-                self._new_line(f"# Add property group to the {node.bone} bone of the {node.target.name} armature")
-                self._new_line(f"bpy.types.PoseBone.{node.name.replace(' ', '_').lower()} = bpy.props.PointerProperty(type=TGR_PG_{node.name.replace(' ', '_')})")
-        self.indent_level -= 1
-        self._new_line("")
-
-    def _unregister_classes(self):
-        """Generate the unregister function for the generated classes"""
-
-        self._new_line("def unregister():")
-        self.indent_level += 1
-        for node in self.property_group_nodes:
-            if not node.target:
-                continue
-            if not node.bone:
-                self._new_line(f"# Remove property group from the {node.target.name} object")
-                self._new_line(f"del bpy.types.Object.{node.name.replace(' ', '_').lower()}")
-            else:
-                self._new_line(f"# Remove property group from the {node.bone} bone of the {node.target.name} armature")
-                self._new_line(f"del bpy.types.PoseBone.{node.name.replace(' ', '_').lower()}")
-        self._new_line("")
-        self._new_line("for cls in reversed(CLASSES):")
-        self.indent_level += 1
-        self._new_line("bpy.utils.unregister_class(cls)")
-        self.indent_level -= 2
-        self._new_line("")
-
-    def _relink_drivers(self):
-        """Generate the helper function to relink the drivers when running the UI script"""
-
-        self._new_line("def relink_drivers():")
-        self.indent_level += 1
-        self._new_line("")
-        self._new_line("if ARMATURE.animation_data:")
-        self.indent_level += 1
-        self._new_line("for driver in ARMATURE.animation_data.drivers:")
-        self.indent_level += 1
-        self._new_line("driver.driver.expression = driver.driver.expression")
-        self.indent_level -= 3
-        self._new_line("")
-
-    def _main(self):
-        """Generate the main execution block for the script"""
-        self._new_line("if __name__ == '__main__':")
-        self.indent_level += 1
-        self._new_line("register()")
-        self._new_line("relink_drivers()")
-        self.indent_level -= 1
-
-    def compile(self):
-        """Compile the node trees into a Python script"""
-        self._set_boilerplate()
-        self._new_line("# =========================================================================")
-        self._new_line("# Callbacks")
-        self._new_line("# =========================================================================")
-        self._compile_callbacks()
-        self._new_line("# =========================================================================")
-        self._new_line("# Property Groups")
-        self._new_line("# =========================================================================")
-        self._compile_property_groups()
-        self._new_line("# =========================================================================")
-        self._new_line("# Operators")
-        self._new_line("# =========================================================================")
-        self._compile_operators()
-        self._new_line("# =========================================================================")
-        self._new_line("# Panels")
-        self._new_line("# =========================================================================")
-        self._compile_panels()
-        self._set_classes_to_register()
-        self._new_line("# =========================================================================")
-        self._new_line("# Register and Unregister")
-        self._new_line("# =========================================================================")
-        self._register_classes()
-        self._unregister_classes()
-        self._new_line("# =========================================================================")
-        self._new_line("# Helper Functions and Main")
-        self._new_line("# =========================================================================")
-        self._relink_drivers()
-        self._main()
-        return self.generated_code
-
-
-def run_tgr_ui_generator(armature=None, tree=None):
-    """Standalone compilation logic. Can be called directly from anywhere"""
-    # Fallback to get active armature if none is passed
-    if armature is None:
-        if bpy.context.active_object and bpy.context.active_object.type == 'ARMATURE':
-            armature = bpy.context.active_object
-        else:
-            selected_armatures = [o for o in bpy.context.selected_objects if o.type == 'ARMATURE']
-            if selected_armatures:
-                armature = selected_armatures[0]
-
-    if not armature:
-        print("[TGR Auto-Compile]: No active or selected Armature found.")
-        return False
-    
-    tree = tree or bpy.context.space_data.edit_tree
-    if not tree:
-        print("[TGR Auto-Compile]: No active node tree found.")
-        return False
-    script_name = f"{tree.name.replace(' ', '_').lower()}.py"
-    if script_name in bpy.data.texts:
-        text_block = bpy.data.texts[script_name]
-        text_block.clear()
-    else:
-        text_block = bpy.data.texts.new(script_name)
-
-    text_block.use_module = True
-
-    # 1. Compile Code
-    compiler = NodeTreeCompiler(tree, armature)
-    generated_code = compiler.compile()
-    text_block.write(generated_code)
-
-
-    # 2. Execute Code
-    exec_globals = {
-        "__name__": "__tgr_runtime__",
-        "__file__": script_name,
-        "__builtins__": __builtins__,
-    }
-
-    try:
-        # Teardown previous classes
-        old_globals = TGR_EXEC_SCOPES.get(script_name)
-        if old_globals and "unregister" in old_globals:
+    def _unregister_property_groups(self) -> None:
+        for prop_name in self.state["pg_pointers"]:
+           if hasattr(bpy.types.Object, prop_name):
+               delattr(bpy.types.Object, prop_name)
+        self.state["pg_pointers"].clear()
+        
+        for cls in reversed(self.state["pg_classes"]):
             try:
-                old_globals["unregister"]()
-            except Exception:
+                bpy.utils.unregister_class(cls)
+            except RuntimeError:
                 pass
+        self.state["pg_classes"].clear()
+    
+    def _register_classes(self, key: str, classes: list) -> None:
+        registered = []
+        for cls in classes:
+            bpy.utils.register_class(cls)
+            registered.append(cls)
+        self.state[key] = registered
+    
+    def _unregister_classes(self, key: str) -> None:
+        for cls in reversed(self.state[key]):
+            try:
+                bpy.utils.unregister_class(cls)
+            except RuntimeError:
+                pass
+        self.state[key].clear()
+    
+    @staticmethod
+    def _relink_drivers(namespace: dict) -> None:
+        gp = namespace.get("GP")
+        if gp and gp.ARMATURE_NAME in bpy.data.objects:
+            armature = gp.ARMATURE
+            if armature.animation_data:
+                for driver in armature.animation_data.drivers:
+                    driver.driver.expression = driver.driver.expression
+    
+    @staticmethod
+    def _redraw_viewports() -> None:
+        if not bpy.context.window_manager:
+            return
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == 'VIEW_3D':
+                    area.tag_redraw()
 
-        # Execute new script string
-        exec(text_block.as_string(), exec_globals)
-        TGR_EXEC_SCOPES[script_name] = exec_globals
 
-        # Register classes
-        if "register" in exec_globals:
-            exec_globals["register"]()
+class Orchestrator:
+    """Coordinates TreeCompilationState, selective sub-compilers, Assembler and RuntimeManager"""
+    
+    COMPILER_MAP = {
+        "callbacks": CallbackCompiler,
+        "property_groups": PropertyGroupCompiler,
+        "operators": OperatorCompiler,
+        "panels": PanelCompiler
+    }
+    
+    def __init__(self, tree: NodeTree, armature: bpy.types.Object):
+        self.tree = tree
+        self.armature = armature
+        self.script_name = f"{clean_name(tree.name).lower()}.py"
+    
+    def run(self, force_all: bool = False) -> bool:
+        tree_state = get_tree_state(self.tree)
+        
+        if force_all or not tree_state.sections:
+            tree_state.set_dirty_sections(*VALID_SECTIONS)
+        
+        dirty = set(tree_state.dirty_sections)
+        if not dirty:
+            return True
+        
+        tree_context = CompilerContext(self.tree, self.armature)
+        
+        # Recompile only dirty sections in dependency order
+        for section_name in VALID_SECTIONS:
+            if section_name in dirty:
+                compiler = self.COMPILER_MAP[section_name]
+                tree_state.sections[section_name] = compiler(tree_context).compile()
+        
+        # Update the text data-block
+        full_code = Assembler(tree_context).assemble(tree_state.sections)
+        text_block = bpy.data.texts.get(self.script_name) or bpy.data.texts.new(self.script_name)
+        text_block.clear()
+        text_block.use_module = True
+        text_block.write(full_code)
+        
+        # Execute ONLY the dirty sections in runtime
+        ok = RuntimeManager(self.script_name).execute_dirty_sections(
+            tree_context=tree_context,
+            sections=tree_state.sections,
+            dirty_sections=dirty
+        )
+        if ok:
+            tree_state.set_clean_sections(*dirty)
+        return ok
 
-        # Tag 3D Viewport for redraw
-        if bpy.context.window_manager:
-            for window in bpy.context.window_manager.windows:
-                for area in window.screen.areas:
-                    if area.type == 'VIEW_3D':
-                        area.tag_redraw()
+# =========================================================================
+# Debounced Entry Point
+# =========================================================================
 
-        return True
+_PENDING_TREES: set[str] = set()
 
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print(f"[TGR Auto-Compile Error]: Execution failed: {e}")
+def _flush_pending_compiles() -> None:
+    tree_names = list(_PENDING_TREES)
+    _PENDING_TREES.clear()
+    for name in tree_names:
+        tree = bpy.data.node_groups.get(name)
+        if tree:
+            run_tgr_ui_generator(tree=tree, immediate=True)
+
+
+def run_tgr_ui_generator(tree=None, immediate: bool = False,
+                         force_all: bool = False) -> bool:
+    """Schedules a debounced incremental compile or runs immediately if immediate set to True"""
+    if tree is None:
+        space = getattr(bpy.context, "space_data", None)
+        tree = getattr(space, "edit_tree", None) if space and space.type == 'NODE_EDITOR' else None
+    
+    if not tree:
         return False
+    
+    if not immediate and not force_all:
+        _PENDING_TREES.add(tree.name)
+        if bpy.app.timers.is_registered(_flush_pending_compiles):
+            bpy.app.timers.unregister(_flush_pending_compiles)
+        bpy.app.timers.register(_flush_pending_compiles, first_interval=0.1)
+        return True
+    
+    armature = tree.armature
+    if armature is None:
+        print("[TGR Auto-Compile]: No armature selected in the TGR UI tab")
+        return False
+    
+    return Orchestrator(tree, armature).run(force_all=force_all)
+    

@@ -1,357 +1,930 @@
 import bpy
-from bpy.types import Node
+from bpy.types import Node, NodeTree
+from idprop.types import IDPropertyArray
+from bpy.props import (
+    FloatProperty,
+    IntProperty,
+    StringProperty,
+    BoolProperty,
+    FloatVectorProperty,
+    IntVectorProperty,
+    EnumProperty,
+    PointerProperty,
+)
 
-from ...node_tree_compilation import run_tgr_ui_generator, BLENDER_ICONS
-from .tgr_node_tree import TGR_NT_UI
+from uuid import uuid4
+
+from ...node_tree_compilation import (
+    BLENDER_ICONS,
+    get_tree_state,
+    run_tgr_ui_generator,
+    clean_name,
+)
+
+from ...executables import (
+    executable_string_get,
+    parse_executables_by_type,
+    parse_executable_metadata,
+    executable_start_line_get,
+    sync_executable_header_in_text,
+)
+
+from .tgr_node_tree import TGR_NT_UI, is_socket_link_compatible
 
 
-def compile_rig_ui(self, context):
-    run_tgr_ui_generator()
+def compile_panels(self, context):
+    tree_state = get_tree_state(self.id_data)
+    tree_state.set_dirty_sections("panels")
+    run_tgr_ui_generator(self.id_data)
+
+
+def compile_props(self, context):
+    tree_state = get_tree_state(self.id_data)
+    tree_state.set_dirty_sections("property_groups", "panels", "operators")
+    run_tgr_ui_generator(self.id_data)
+
+
+def compile_callbacks(self, context):
+    tree_state = get_tree_state(self.id_data)
+    tree_state.set_dirty_sections("callbacks")
+    run_tgr_ui_generator(self.id_data)
+
+
+def compile_operators(self, context):
+    tree_state = get_tree_state(self.id_data)
+    tree_state.set_dirty_sections("operators", "panels")
+    run_tgr_ui_generator(self.id_data)
+
 
 # ===========================================================
-# DATA TREE NODES
+# CACHE
 # ===========================================================
-class BaseDataNode(Node):
+_property_catalogs: dict[int, dict[str, Node]] = {}
+
+
+def build_catalog(tree: NodeTree) -> dict[str, Node]:
+    catalog = {}
+    property_nodes = (
+        "TGR_PF_ND_Bool",
+        "TGR_PF_ND_Color",
+        "TGR_PF_ND_Enum",
+        "TGR_PF_ND_Float",
+        "TGR_PF_ND_Int",
+        "TGR_PF_ND_Object",
+        "TGR_PF_ND_String",
+        "TGR_PF_ND_Vector"
+    )
+    for node in tree.nodes:
+        if node.bl_idname not in property_nodes or not node.outputs[0].is_linked:
+            continue
+
+        if not any(link.to_node.bl_idname == "TGR_PP_ND_PropertyGroup" for link in node.outputs[0].links):
+            continue
+
+        catalog[node.field_id] = node
+
+    return catalog
+
+
+def get_property_catalog(tree: NodeTree) -> dict[str, Node]:
+    key = tree.as_pointer()
+
+    if key not in _property_catalogs:
+        _property_catalogs[key] = build_catalog(tree)
+
+    return _property_catalogs[key]
+
+
+def invalidate_property_catalog(tree: NodeTree) -> None:
+    key = tree.as_pointer()
+
+    if key in _property_catalogs:
+        del _property_catalogs[key]
+ 
+# ===========================================================
+# VALUE NODES
+# ===========================================================
+
+class TGR_VL_ND_Float(Node):
+    bl_idname = "TGR_VL_ND_Float"
+    bl_label = "Float Value"
+    bl_icon = 'EVENT_V'
+
+    default_value: FloatProperty(name="Value", default=0.0,
+                                 update=compile_panels)
+
+    def init(self, context):
+        self.outputs.new('NodeSocketFloat', "Value")
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "default_value", text="")
+
+
+class TGR_VL_ND_Int(Node):
+    bl_idname = "TGR_VL_ND_Int"
+    bl_label = "Integer Value"
+    bl_icon = 'EVENT_V'
+
+    default_value: IntProperty(name="Value", default=0, update=compile_panels)
+
+    def init(self, context):
+        self.outputs.new('NodeSocketInt', "Value")
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "default_value", text="")
+
+
+class TGR_VL_ND_String(Node):
+    bl_idname = "TGR_VL_ND_String"
+    bl_label = "String Value"
+    bl_icon = 'EVENT_V'
+
+    default_value: StringProperty(name="Value", default="",
+                                  update=compile_panels)
+
+    def init(self, context):
+        self.outputs.new('NodeSocketString', "Value")
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "default_value", text="", placeholder="Text")
+
+
+class TGR_VL_ND_Bool(Node):
+    bl_idname = "TGR_VL_ND_Bool"
+    bl_label = "Bool Value"
+    bl_icon = 'EVENT_V'
+
+    default_value: BoolProperty(
+        name="Value", default=False, update=compile_panels)
+
+    def init(self, context):
+        self.outputs.new('NodeSocketBool', "Value")
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "default_value",
+                    text=f"{"True" if self.default_value else "False"}", toggle=True)
+
+
+class TGR_VL_ND_Float_Vector(Node):
+    bl_idname = "TGR_VL_ND_Float_Vector"
+    bl_label = "Float Vector Value"
+    bl_icon = 'EVENT_V'
+
+    default_value: FloatVectorProperty(name="Value", default=(0.0, 0.0, 0.0),
+                                       update=compile_panels)
+
+    def init(self, context):
+        self.outputs.new('NodeSocketVector', "Value")
+
+    def draw_buttons(self, context, layout):
+        col = layout.column(align=True)
+        col.prop(self, "default_value", text="")
+
+
+class TGR_VL_ND_Int_Vector(Node):
+    bl_idname = "TGR_VL_ND_Int_Vector"
+    bl_label = "Integer Vector Value"
+    bl_icon = 'EVENT_V'
+
+    default_value: IntVectorProperty(name="Value", default=(0, 0, 0),
+                                     update=compile_panels)
+
+    def init(self, context):
+        self.outputs.new('NodeSocketVector', "Value")
+
+    def draw_buttons(self, context, layout):
+        col = layout.column(align=True)
+        col.prop(self, "default_value", text="")
+
+
+class TGR_VL_ND_Color(Node):
+    bl_idname = "TGR_VL_ND_Color"
+    bl_label = "Color Value"
+    bl_icon = 'EVENT_V'
+
+    default_value: FloatVectorProperty(name="Color", default=(0.5, 0.5, 0.5),
+                                       subtype='COLOR', update=compile_panels)
+
+    def init(self, context):
+        self.outputs.new('NodeSocketColor', "Color")
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "default_value", text="")
+
+
+# ===========================================================
+# PROPERTY FIELD NODES
+# ===========================================================
+class TGR_PF_ND_Get_Property(Node):
+    bl_idname = "TGR_PF_ND_Get_Property"
+    bl_label = "Get Property"
+    bl_icon = "EVENT_F"
+
+    def _get_property_enum_items(self, context) -> list[tuple[str, str, str]]:
+        """Dynamically generate enum items based on the property nodes available in the data tree"""
+        items = [("NONE", "None", "")]
+        for node_id, node in get_property_catalog(self.id_data).items():
+            items.append((node_id, node.name, node.description))
+        return items
+
+    def _enum_update(self, context):
+
+        if not any(socket.is_linked for socket in self.outputs):
+            return
+
+        for link in self.outputs[0].links:
+            if link.to_node.bl_idname == "TGR_LY_ND_Prop":
+                link.to_node.update()
+        
+        compile_panels(self, context)
+
+    @property
+    def current_node(self) -> Node | None:
+        return get_property_catalog(self.id_data).get(self.property_enum)
+
+    property_enum: EnumProperty(name="Property",
+                                items=_get_property_enum_items,
+                                update=_enum_update)
+
+    def init(self, context):
+        self.outputs.new('TGR_SKT_Property', "Prop")
+        self.outputs.new('NodeSocketString', "Name")
+    
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "property_enum")
+
+
+class BasePropertyNode(Node):
     """Base class for all data tree nodes"""
-    name: bpy.props.StringProperty(name="Name", default="", update=compile_rig_ui)
-    description: bpy.props.StringProperty(name="Description", default="", update=compile_rig_ui)
-    overridable: bpy.props.BoolProperty(name="Overridable", default=False, description="Whether this property can be overridden")
+    name: StringProperty(name="Name", default="", update=compile_props)
+    description: StringProperty(name="Description",
+                                default="",
+                                update=compile_props)
+    overridable: BoolProperty(name="Overridable", default=False,
+                              description="Whether this property can be overridden")
+    field_id: StringProperty(options={"HIDDEN"})
+
+    def copy(self, node):
+        self.field_id = uuid4().hex
+        invalidate_property_catalog(self.id_data)
+
+    def free(self):
+        invalidate_property_catalog(self.id_data)
+
+    def _init_field(self):
+        self.field_id = uuid4().hex
+        invalidate_property_catalog(self.id_data)
+    
+    def _update_param_get(self) -> str:
+        """Returns the update parameter if a Callback node is linked"""
+        update_socket = self.inputs.get("Update")
+        if update_socket and update_socket.is_linked:
+            cb_node = update_socket.links[0].from_node
+            if cb_node.bl_idname == "TGR_EX_ND_Callback" and cb_node.exec_name.strip():
+                return f", update=lambda self, context: {cb_node.script_func_name}(self, context)"
+        return ""
+
+    def parameters_as_string(self):
+        raise NotImplementedError(
+            "This method should be implemented in subclasses"
+            " to return the parameters as a string for code generation.")
+
+    @property
+    def prop_type(self) -> str:
+        """Returns the property type to be used in the generated code"""
+        raise NotImplementedError(
+            "This method should be implemented in subclasses")
+    
+    @property
+    def script_prop_name(self) -> str:
+        """Returns the clean property script name"""
+        return clean_name(self.name.lower())
 
 
-def is_data_update(self, context):
-    compile_rig_ui(self, context)
-    if self.is_data:
-        self.inputs[0].enabled = True
-    else:
-        self.inputs[0].enabled = False
-
-class TGR_ND_Float(BaseDataNode):
-    bl_idname = "TGR_ND_Float"
+class TGR_PF_ND_Float(BasePropertyNode):
+    bl_idname = "TGR_PF_ND_Float"
     bl_label = "Float"
     bl_icon = 'EVENT_F'
 
-    is_data: bpy.props.BoolProperty(name="Is Group Data", default=False, description="Whether this node is a data node", update=is_data_update)
-    default_value: bpy.props.FloatProperty(name="Value", default=0.0, description="Default value for the float output", update=compile_rig_ui)
-    min_value: bpy.props.FloatProperty(name="Min Value", default=0.0, description="Minimum value for the float output", update=compile_rig_ui)
-    max_value: bpy.props.FloatProperty(name="Max Value", default=1.0, description="Maximum value for the float output", update=compile_rig_ui)
-    
+    default_value: FloatProperty(name="Value",
+                                 default=0.0,
+                                 description="Default value for the float output",
+                                 update=compile_props)
+    min_value: FloatProperty(name="Min Value", default=0.0,
+                             description="Minimum value for the float output",
+                             update=compile_props)
+    max_value: FloatProperty(name="Max Value", default=1.0,
+                             description="Maximum value for the float output",
+                             update=compile_props)
+    subtype: EnumProperty(name="Subtype",
+                          description="Unit used for the float value in UI",
+                          items=(('FACTOR', 'Factor', ''),
+                                 ('PERCENTAGE', 'Percentage', ''),
+                                 ('METRIC', 'Metric', '')))
+
     def init(self, context):
-        self.outputs.new('NodeSocketFloat', "Float")
+        self._init_field()
+        self.outputs.new('TGR_SKT_Property', "Prop")
         self.inputs.new('TGR_SKT_Executable', "Update")
-    
+
     def draw_buttons(self, context, layout):
-        layout.prop(self, "is_data", text="Is Group Data", toggle=True)
-        if self.is_data:
-            layout.prop(self, "name", text="", placeholder="Name")
-            layout.prop(self, "description", text="", placeholder="Description")
+        layout.prop(self, "name", text="", placeholder="Name")
+        layout.prop(self, "description", text="", placeholder="Description")
         layout.prop(self, "default_value", text="Value")
-        if self.is_data:
-            layout.prop(self, "min_value", text="Min")
-            layout.prop(self, "max_value", text="Max")
+        layout.prop(self, "min_value", text="Min")
+        layout.prop(self, "max_value", text="Max")
+
+    def parameters_as_string(self):
+        return (
+            f"name='{self.name}', default={self.default_value}, "
+            f"min={self.min_value}, max={self.max_value}, "
+            f"description='{self.description}'{self._update_param_get()}"
+        )
+    @property
+    def prop_type(self) -> str:
+        return "FloatProperty"
 
 
-class TGR_ND_Integer(BaseDataNode):
-    bl_idname = "TGR_ND_Integer"
+class TGR_PF_ND_Int(BasePropertyNode):
+    bl_idname = "TGR_PF_ND_Int"
     bl_label = "Integer"
     bl_icon = 'EVENT_I'
 
-    is_data: bpy.props.BoolProperty(name="Is Group Data", default=False, description="Whether this node is a data node", update=is_data_update)
-    default_value: bpy.props.IntProperty(name="Value", default=0, description="Default value for the integer output", update=compile_rig_ui)
-    min_value: bpy.props.IntProperty(name="Min Value", default=0, description="Minimum value for the integer output", update=compile_rig_ui)
-    max_value: bpy.props.IntProperty(name="Max Value", default=100, description="Maximum value for the integer output", update=compile_rig_ui)
-    
+    default_value: IntProperty(name="Value", default=0,
+                               description="Default value for the integer output",
+                               update=compile_props)
+    min_value: IntProperty(name="Min Value", default=0,
+                           description="Minimum value for the integer output",
+                           update=compile_props)
+    max_value: IntProperty(name="Max Value", default=100,
+                           description="Maximum value for the integer output",
+                           update=compile_props)
+
     def init(self, context):
-        self.outputs.new('NodeSocketInt', "Integer")
+        self._init_field()
+        self.outputs.new('TGR_SKT_Property', "Prop")
         self.inputs.new('TGR_SKT_Executable', "Update")
+
     def draw_buttons(self, context, layout):
-        layout.prop(self, "is_data", text="Is Group Data", toggle=True)
-        if self.is_data:
-            layout.prop(self, "name", text="", placeholder="Name")
-            layout.prop(self, "description", text="", placeholder="Description")
+        layout.prop(self, "name", text="", placeholder="Name")
+        layout.prop(self, "description", text="", placeholder="Description")
         layout.prop(self, "default_value", text="Value")
-        if self.is_data:
-            layout.prop(self, "min_value", text="Min")
-            layout.prop(self, "max_value", text="Max")
+        layout.prop(self, "min_value", text="Min")
+        layout.prop(self, "max_value", text="Max")
+
+    def parameters_as_string(self):
+        return (
+            f"name='{self.name}', default={self.default_value}, "
+            f"min={self.min_value}, max={self.max_value}, "
+            f"description='{self.description}'{self._update_param_get()}"
+        )
+        
+    @property
+    def prop_type(self) -> str:
+        return "IntProperty"
 
 
-class TGR_ND_String(BaseDataNode):
-    bl_idname = "TGR_ND_String"
+class TGR_PF_ND_String(BasePropertyNode):
+    bl_idname = "TGR_PF_ND_String"
     bl_label = "String"
     bl_icon = 'EVENT_S'
-    
-    is_data: bpy.props.BoolProperty(name="Is Group Data", default=False, description="Whether this node is a data node", update=is_data_update)
-    default_value: bpy.props.StringProperty(name="Value", default="", description="Default value for the string output", update=compile_rig_ui)
-    
+
+    default_value: StringProperty(name="Value", default="",
+                                  description="Default value for the string output",
+                                  update=compile_props)
+
     def init(self, context):
-        self.outputs.new('NodeSocketString', "String")
+        self._init_field()
+        self.outputs.new('TGR_SKT_Property', "Prop")
         self.inputs.new('TGR_SKT_Executable', "Update")
-    
+
     def draw_buttons(self, context, layout):
-        layout.prop(self, "is_data", text="Is Group Data", toggle=True)
-        if self.is_data:
-            layout.prop(self, "name", text="", placeholder="Name")
-            layout.prop(self, "description", text="", placeholder="Description")
+        layout.prop(self, "name", text="", placeholder="Name")
+        layout.prop(self, "description", text="", placeholder="Description")
         layout.prop(self, "default_value", text="", placeholder="String Value")
 
+    def parameters_as_string(self):
+        return (
+            f"name='{self.name}', default='{self.default_value}', "
+            f"description='{self.description}'{self._update_param_get()}"
+        )
+        
+    @property
+    def prop_type(self) -> str:
+        return "StringProperty"
 
-class TGR_ND_Boolean(BaseDataNode):
-    bl_idname = "TGR_ND_Boolean"
+
+class TGR_PF_ND_Bool(BasePropertyNode):
+    bl_idname = "TGR_PF_ND_Bool"
     bl_label = "Boolean"
     bl_icon = 'EVENT_B'
 
-    is_data: bpy.props.BoolProperty(name="Is Group Data", default=False, description="Whether this node is a data node", update=is_data_update)
-    default_value: bpy.props.BoolProperty(name="Value", default=False, description="Default value for the boolean output", update=compile_rig_ui)
-    
+    default_value: BoolProperty(name="Value", default=False,
+                                description="Default value for the boolean output",
+                                update=compile_props)
+
     def init(self, context):
-        self.outputs.new('NodeSocketBool', "Boolean")
+        self._init_field()
+        self.outputs.new('TGR_SKT_Property', "Prop")
         self.inputs.new('TGR_SKT_Executable', "Update")
-        
+
     def draw_buttons(self, context, layout):
-        layout.prop(self, "is_data", text="Is Group Data", toggle=True)
-        if self.is_data:
-            layout.prop(self, "name", text="", placeholder="Name")
-            layout.prop(self, "description", text="", placeholder="Description")
+        layout.prop(self, "name", text="", placeholder="Name")
+        layout.prop(self, "description", text="", placeholder="Description")
         layout.prop(self, "default_value", text="Value")
 
+    def parameters_as_string(self):
+        return (
+            f"name='{self.name}', default={self.default_value}, "
+            f"description='{self.description}'{self._update_param_get()}"
+        )
 
-class TGR_ND_Vector(BaseDataNode):
-    bl_idname = "TGR_ND_Vector"
+    @property
+    def prop_type(self) -> str:
+        return "BoolProperty"
+
+
+class TGR_PF_ND_Vector(BasePropertyNode):
+    bl_idname = "TGR_PF_ND_Vector"
     bl_label = "Vector"
     bl_icon = 'EVENT_V'
 
-    is_data: bpy.props.BoolProperty(name="Is Group Data", default=False, description="Whether this node is a data node", update=is_data_update)
-    default_value: bpy.props.FloatVectorProperty(name="Value", default=(0.0, 0.0, 0.0), description="Default value for the vector output", update=compile_rig_ui)
-    min_value: bpy.props.FloatProperty(name="Min Value", default=0.0, description="Minimum value for the vector output", update=compile_rig_ui)
-    max_value: bpy.props.FloatProperty(name="Max Value", default=1.0, description="Maximum value for the vector output", update=compile_rig_ui)
-    
+    default_value: FloatVectorProperty(name="Value", default=(0.0, 0.0, 0.0),
+                                       description="Default value for the vector output",
+                                       update=compile_props)
+    min_value: FloatProperty(name="Min Value", default=0.0,
+                             description="Minimum value for the vector output",
+                             update=compile_props)
+    max_value: FloatProperty(name="Max Value", default=1.0,
+                             description="Maximum value for the vector output",
+                             update=compile_props)
+
     def init(self, context):
-        self.outputs.new('NodeSocketVector', "Vector")
+        self._init_field()
+        self.outputs.new('TGR_SKT_Property', "Prop")
         self.inputs.new('TGR_SKT_Executable', "Update")
-        
+
     def draw_buttons(self, context, layout):
-        layout.prop(self, "is_data", text="Is Group Data", toggle=True)
-        if self.is_data:
-            layout.prop(self, "name", text="", placeholder="Name")
-            layout.prop(self, "description", text="", placeholder="Description")
+        layout.prop(self, "name", text="", placeholder="Name")
+        layout.prop(self, "description", text="", placeholder="Description")
         col = layout.column(align=True)
         col.prop(self, "default_value")
-        if self.is_data:
-            col.separator()
-            col.prop(self, "min_value")
-            col.prop(self, "max_value")
+        col.separator()
+        col.prop(self, "min_value")
+        col.prop(self, "max_value")
+
+    def parameters_as_string(self):
+        return (
+            f"name='{self.name}', default={tuple(self.default_value)}, "
+            f"min={self.min_value}, max={self.max_value}, "
+            f"description='{self.description}'{self._update_param_get()}"
+        )
+
+    @property
+    def prop_type(self) -> str:
+        return "FloatVectorProperty"
 
 
-class TGR_ND_Color(BaseDataNode):
-    bl_idname = "TGR_ND_Color"
+class TGR_PF_ND_Color(BasePropertyNode):
+    bl_idname = "TGR_PF_ND_Color"
     bl_label = "Color"
     bl_icon = 'IMAGE_RGB_ALPHA'
 
-    is_data: bpy.props.BoolProperty(name="Is Group Data", default=False, description="Whether this node is a data node", update=is_data_update)
-    default_value: bpy.props.FloatVectorProperty(name="Value", subtype='COLOR', default=(1.0, 1.0, 1.0), description="Default value for the color output", update=compile_rig_ui)
-    
-    def init(self, context):
-        self.outputs.new('NodeSocketColor', "Color")
-        self.inputs.new('TGR_SKT_Executable', "Update")
-        
-    def draw_buttons(self, context, layout):
-        layout.prop(self, "is_data", text="Is Group Data", toggle=True)
-        if self.is_data:
-            layout.prop(self, "name", text="", placeholder="Name")
-            layout.prop(self, "description", text="", placeholder="Description")
-        layout.prop(self, "default_value", text="")
-        
+    default_value: FloatVectorProperty(name="Value", subtype='COLOR', default=(
+        1.0, 1.0, 1.0), description="Default value for the color output", update=compile_props)
 
-class TGR_ND_Enum(BaseDataNode):
-    bl_idname = "TGR_ND_Enum"
+    def init(self, context):
+        self._init_field()
+        self.outputs.new('TGR_SKT_Property', "Prop")
+        self.inputs.new('TGR_SKT_Executable', "Update")
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "name", text="", placeholder="Name")
+        layout.prop(self, "description", text="", placeholder="Description")
+        layout.prop(self, "default_value", text="")
+
+    def parameters_as_string(self):
+        return (
+            f"name='{self.name}', default={tuple(self.default_value)}, "
+            f"subtype='COLOR', "
+            f"description='{self.description}'{self._update_param_get()}"
+        )
+
+    @property
+    def prop_type(self) -> str:
+        return "FloatVectorProperty"
+
+
+class TGR_PF_ND_Enum(BasePropertyNode):
+    bl_idname = "TGR_PF_ND_Enum"
     bl_label = "Enum"
     bl_icon = 'LINENUMBERS_OFF'
-    
+
     def init(self, context):
+        self._init_field()
         self.inputs.new('TGR_SKT_Executable', "Update")
-        self.inputs.new('TGR_SKT_EnumItem', "Item 001")
-        self.outputs.new('TGR_SKT_Enum', "Enum")
-    
+        self.inputs.new('TGR_SKT_EnumItem', "Item 01")
+        self.outputs.new('TGR_SKT_Property', "Prop")
+
     def update(self):
         if not self.inputs:
             return
-        
+
         if self.inputs[-1].is_linked:
             new_index = len(self.inputs) + 1
-            self.inputs.new('TGR_SKT_EnumItem', f"Item {new_index:03d}")
-        
+            self.inputs.new('TGR_SKT_EnumItem', f"Item {new_index:02d}")
+
         while len(self.inputs) > 2 and not self.inputs[-2].is_linked:
             self.inputs.remove(self.inputs[-1])
-    
+
+        compile_props(self, bpy.context)
+
     def draw_buttons(self, context, layout):
         layout.prop(self, "name", text="", placeholder="Name")
         layout.prop(self, "description", text="", placeholder="Description")
 
-class TGR_ND_EnumItem(BaseDataNode):
-    bl_idname = "TGR_ND_EnumItem"
+    def parameters_as_string(self):
+        items = []
+        for input_socket in self.inputs:
+            if input_socket.bl_idname == 'TGR_SKT_EnumItem' and input_socket.is_linked:
+                enum_node = input_socket.links[0].from_node
+                items.append(
+                    (enum_node.name.upper(), enum_node.name, enum_node.description))
+        return (
+            f"name='{self.name}', description='{self.description}', "
+            f"items={items}, default='{items[0][0] if items else None}'"
+            f"{self._update_param_get()}"
+        )
+
+    @property
+    def prop_type(self) -> str:
+        return "EnumProperty"
+
+
+class TGR_PF_ND_EnumItem(BasePropertyNode):
+    bl_idname = "TGR_PF_ND_EnumItem"
     bl_label = "Enum Item"
     bl_icon = 'LINENUMBERS_ON'
-        
+
     def init(self, context):
-        self.outputs.new('TGR_SKT_EnumItem', "Enum")
-    
+        self.outputs.new('TGR_SKT_EnumItem', "Item")
+
     def draw_buttons(self, context, layout):
         layout.prop(self, "name", text="", placeholder="Name")
         layout.prop(self, "description", text="", placeholder="Description")
 
+    def parameters_as_string(self):
+        return f"name='{self.name}', description='{self.description}'"
 
-class TGR_ND_Object(BaseDataNode):
-    bl_idname = "TGR_ND_Object"
+    @property
+    def prop_type(self) -> str:
+        return "EnumItem"
+
+
+class TGR_PF_ND_Object(BasePropertyNode):
+    bl_idname = "TGR_PF_ND_Object"
     bl_label = "Object"
     bl_icon = 'OBJECT_DATAMODE'
-    
-    name: bpy.props.StringProperty(name="Name", default="")
-    default_value: bpy.props.PointerProperty(name="Value", type=bpy.types.Object, description="Default value for the object output")
-    
+
+    default_value: PointerProperty(name="Value", type=bpy.types.Object,
+                                   description="Default value for the object output", update=compile_props)
+
     def init(self, context):
-        self.outputs.new('NodeSocketObject', "Object")
+        self._init_field()
+        self.outputs.new('TGR_SKT_Property', "Prop")
         self.inputs.new('TGR_SKT_Executable', "Update")
-    
+
     def draw_buttons(self, context, layout):
         layout.prop(self, "name", text="", placeholder="Name")
         layout.prop(self, "description", text="", placeholder="Description")
         layout.prop(self, "default_value", text="", placeholder="Object Value")
 
+    def parameters_as_string(self):
+        return (
+            f"name='{self.name}', description='{self.description}', "
+            f"type=bpy.types.Object{self._update_param_get()}"
+        )
+
+    @property
+    def prop_type(self) -> str:
+        return "PointerProperty"
+
+
 # ===========================================================
-# PROPERTY GROUP NODES
+# PROPERTY GROUP NODE
 # ===========================================================
-class TGR_DT_ND_PropertyGroup(Node):
-    bl_idname = "TGR_DT_ND_PropertyGroup"
+class TGR_PP_ND_PropertyGroup(Node):
+    bl_idname = "TGR_PP_ND_PropertyGroup"
     bl_label = "Property Group"
     bl_icon = 'GROUP'
+
+    name: StringProperty(name="Name", default="Rig Data",
+                         description="Name of the property group", update=compile_props)
+
+    @property
+    def script_class_name(self) -> str:
+        return f"TGR_PG_{clean_name(self.name.strip())}"
     
-    name: bpy.props.StringProperty(name="Name", default="Rig Data", description="Name of the property group", update=compile_rig_ui)
-    target: bpy.props.PointerProperty(name="Target Object", type=bpy.types.Object, description="Object that contains the property group", update=compile_rig_ui)
-    bone: bpy.props.StringProperty(name="Bone", default="", description="Name of the bone that contains the property group (optional)", update=compile_rig_ui)
+    @property
+    def script_prop_name(self) -> str:
+        return clean_name(self.name.strip().lower())
     
     def init(self, context):
-        self.inputs.new('TGR_SKT_Property', "Property 001")
+        self.inputs.new('TGR_SKT_Property', "Property 01")
     
+    def insert_link(self, link):
+        if not is_socket_link_compatible(link.from_socket, link.to_socket):
+            link.is_valid = False
+
     def update(self):
         if not self.inputs:
             return
-        
+
+        invalidate_property_catalog(self.id_data)
+
         if self.inputs[-1].is_linked:
             new_index = len(self.inputs) + 1
-            self.inputs.new('TGR_SKT_Property', f"Property {new_index:03d}")
-        
+            self.inputs.new('TGR_SKT_Property', f"Property {new_index:02d}")
+
         while len(self.inputs) > 1 and not self.inputs[-2].is_linked:
             self.inputs.remove(self.inputs[-1])
-    
+
     def draw_buttons(self, context, layout):
         layout.prop(self, "name", text="", placeholder="Name")
-        layout.prop(self, "target", text="", placeholder="Target Object")
-        if self.target and self.target.type == 'ARMATURE':
-            layout.prop_search(self, "bone", self.target.data, "bones", text="Bone", icon='BONE_DATA')
 
 # ===========================================================
 # EXECUTABLE NODES
 # ===========================================================
-def get_executable_string(self, exec_type: str) -> str:
-    """Returns the executable string for the execute method"""
-    text_block = bpy.data.texts.get("tgr_executables.py")
-    if not text_block:
-        return ""
 
-    if not self.name in text_block.as_string():
-        return ""
+def _on_operator_meta_update(self, context):
+    if getattr(self, "_is_syncing", False):
+        return
+    
+    if self.exists_in_text and self.exec_name.strip():
+        sync_executable_header_in_text(self)
+        
+        if self.id_data:
+            for other in self.id_data.nodes:
+                if (
+                    other != self
+                    and other.bl_idname == self.bl_idname
+                    and other.exec_id == self.exec_id
+                ):
+                    other["_is_syncing"] = True
+                    other.exec_name = self.exec_name
+                    other.exec_label = self.exec_label
+                    other["_is_syncing"] = False
+    
+    compile_operators(self, context)
 
-    start_marker = f"# [START] {exec_type}: {self.name}"
-    end_marker = f"# [END] {exec_type}: {self.name}"
-
-    executable_string = ""
-    started = False
-    for line in text_block.as_string().splitlines():
-        if line.strip() == start_marker:
-            started = True
-            continue
-        if line.strip() == end_marker:
-            break
-        if started:
-            executable_string += line + "\n"
-
-    return executable_string    
-
-class TGR_EX_Operator(Node):
-    bl_idname = "TGR_EX_Operator"
+class TGR_EX_ND_Operator(Node):
+    bl_idname = "TGR_EX_ND_Operator"
     bl_label = "Operator"
-    bl_icon = 'NODE'
+    bl_icon = 'PLAY'
     
-    name: bpy.props.StringProperty(name="Name", default="")
-    label: bpy.props.StringProperty(name="Label", default="")
+    def _get_operator_items(self, context):
+        return parse_executables_by_type("OPERATOR")
     
+    def _on_selection_change(self, context):
+        self["_is_syncing"] = True
+        try:
+            if self.selected_executable == "NEW":
+                self.exec_id = uuid4().hex
+                self.exec_name = ""
+                self.exec_label = ""
+            else:
+                self.exec_id = self.selected_executable
+                metadata = parse_executable_metadata("OPERATOR", self.exec_id)
+                if metadata:
+                    self.exec_name = metadata["exec_name"]
+                    self.exec_label = metadata["bl_label"] or metadata["exec_name"]
+        finally:
+            self["_is_syncing"] = False
+        
+        if self.selected_executable != "NEW":
+            compile_operators(self, context)
+
+    selected_executable: EnumProperty(
+        name="Operator",
+        items = _get_operator_items,
+        default=0,
+        update=_on_selection_change,
+    )
+    exec_id: StringProperty(
+        name="Executable ID",
+        default="",
+        options={"HIDDEN"}
+    )
+    exec_name: StringProperty(
+        name="Name",
+        default="",
+        description="Name of the operator",
+        update=_on_operator_meta_update
+    )
+    exec_label: StringProperty(
+        name="Label",
+        default="",
+        description="Label for the operator, used for search with F3",
+        update=_on_operator_meta_update
+    )
+
     @property
     def executable_string(self) -> str:
         """Returns the executable string for the execute method"""
-        return get_executable_string(self, "OPERATOR")
+        return executable_string_get(self, "OPERATOR")
 
-    def _check_operator_exists(self):
-        try:
-            text_block = bpy.data.texts["tgr_executables.py"]
-        except KeyError:
-            return False
-        return f"OPERATOR: {self.name}" in text_block.as_string()
+    @property
+    def exists_in_text(self) -> bool:
+        return executable_start_line_get("OPERATOR", self.exec_id) is not None
     
+    @property
+    def script_class_name(self) -> str:
+        return f"TGR_OT_{clean_name(self.exec_name.strip())}"
+    
+    @property
+    def script_idname(self) -> str:
+        return f"tgr.{clean_name(self.exec_name.strip()).lower()}"
+
     def init(self, context):
+        self.exec_id = uuid4().hex
         self.outputs.new('TGR_SKT_Executable', "Executable")
-    
+        self.outputs.new('NodeSocketString', "Name")
+        self.outputs.new('NodeSocketString', "Label")
+
+    def copy(self, node):
+        if self.selected_executable == "NEW" and not node.exists_in_text:
+            self.exec_id = uuid4().hex
+
     def draw_buttons(self, context, layout):
-        layout.prop(self, "name", text="", placeholder="Name")
-        layout.prop(self, "label", text="", placeholder="Label")
-        if not self._check_operator_exists():
-            operator = layout.operator("tgr.create_executable", text="Create Executable", icon='ADD')
-            operator.name = self.name
-            operator.label = self.label
-            operator.exec_type = "OPERATOR"
+        layout.prop(self, "selected_executable", text="")
+        
+        col = layout.column(align=True)
+        col.prop(self, "exec_name", text="", placeholder="Name")
+        col.prop(self, "exec_label", text="", placeholder="Label")
+        
+        if not self.exists_in_text:
+            row = layout.row()
+            row.enabled = bool(self.exec_name.strip())
+            op = row.operator(
+                "tgr.create_executable",
+                text="Create",
+                icon='ADD',
+            )
+            op.exec_id = self.exec_id
+            
+        
+        else:
+            row = layout.row(align=True)
+            edit_op = row.operator(
+                "tgr.edit_executable",
+                text="Edit",
+                icon='TEXT',
+            )
+            edit_op.exec_id = self.exec_id
+            edit_op.exec_type = "OPERATOR"
+            
+            reload_op = row.operator(
+                "tgr.reload_executable",
+                text="Reload",
+                icon='FILE_REFRESH',
+            )
+            reload_op.exec_type = "OPERATOR"
 
 
-class TGR_EX_Callback(Node):
-    bl_idname = "TGR_EX_Callback"
+def _on_callback_meta_update(self, context):
+    if getattr(self, "_is_syncing", False):
+        return
+    
+    if self.exists_in_text and self.exec_name.strip():
+        sync_executable_header_in_text(self)
+        
+        if self.id_data:
+            for other in self.id_data.nodes:
+                if (
+                    other != self
+                    and other.bl_idname == self.bl_idname
+                    and other.exec_id == self.exec_id
+                ):
+                    other["_is_syncing"] = True
+                    other.exec_name = self.exec_name
+                    other["_is_syncing"] = False
+    
+    tree = self.id_data
+    get_tree_state(tree).set_dirty_sections("callbacks", "property_groups")
+    run_tgr_ui_generator(tree)
+
+
+class TGR_EX_ND_Callback(Node):
+    bl_idname = "TGR_EX_ND_Callback"
     bl_label = "Callback"
-    bl_icon = 'NODE'
+    bl_icon = 'PLAY'
     
-    name: bpy.props.StringProperty(name="Name", default="")
+    def _get_callback_items(self, context):
+        return parse_executables_by_type("CALLBACK")
     
+    def _on_selection_change(self, context):
+        self["_is_syncing"] = True
+        try:
+            if self.selected_executable == "NEW":
+                self.exec_id = uuid4().hex
+                self.exec_name = ""
+            else:
+                self.exec_id = self.selected_executable
+                metadata = parse_executable_metadata("CALLBACK", self.exec_id)
+                if metadata:
+                    self.exec_name = metadata["exec_name"]
+        finally:
+            self["_is_syncing"] = False
+        
+        if self.selected_executable != "NEW":
+            compile_callbacks(self, context)
+
+    selected_executable: EnumProperty(
+        name="Callback",
+        items=_get_callback_items,
+        default=0,
+        update=_on_selection_change,
+    )
+    exec_name: StringProperty(
+        name="Name",
+        default="",
+        description="Name of the callback",
+        update=_on_callback_meta_update
+    )
+    exec_id: StringProperty(
+        name="Executable ID",
+        default="",
+        options={"HIDDEN"}
+    )
+
     @property
     def executable_string(self) -> str:
         """Returns the executable string for the execute method"""
-        return get_executable_string(self, "CALLBACK")
+        return executable_string_get(self, "CALLBACK")
+    @property
+    def exists_in_text(self):
+        return executable_start_line_get("CALLBACK", self.exec_id) is not None
+    
+    @property
+    def script_func_name(self) -> str:
+        return clean_name(self.exec_name.strip().lower())
 
-    def _check_operator_exists(self):
-        try:
-            text_block = bpy.data.texts["tgr_executables.py"]
-        except KeyError:
-            return False
-        return f"CALLBACK: {self.name}" in text_block.as_string()
-    
     def init(self, context):
+        self.exec_id = uuid4().hex
         self.outputs.new('TGR_SKT_Executable', "Executable")
-    
+
+    def copy(self, node):
+        if self.selected_executable == "NEW" and not node.exists_in_text:
+            self.exec_id = uuid4().hex
+
     def draw_buttons(self, context, layout):
-        layout.prop(self, "name", text="", placeholder="Name")
-        if not self._check_operator_exists():
-            operator = layout.operator("tgr.create_executable", text="Create Executable", icon='ADD')
-            operator.name = self.name
-            operator.exec_type = "CALLBACK"
+        layout.prop(self, "selected_executable", text="")
+        layout.prop(self, "exec_name", text="", placeholder="Name")
+        
+        if not self.exists_in_text:
+            row = layout.row()
+            row.enabled = bool(self.exec_name.strip())
+            op = row.operator(
+                "tgr.create_executable",
+                text="Create",
+                icon="ADD"
+            )
+            op.exec_id = self.exec_id
+        
+        else:
+            row = layout.row(align=True)
+            edit_op = row.operator(
+                "tgr.edit_executable",
+                text="Edit",
+                icon="TEXT",
+            )
+            edit_op.exec_id = self.exec_id
+            edit_op.exec_type = "CALLBACK"
+            
+            reload_op = row.operator(
+                "tgr.reload_executable",
+                text="Reload",
+                icon="FILE_REFRESH"
+            )
+            reload_op.exec_type = "CALLBACK"
+            
 # ==========================================================
 # Layout Nodes
 # ==========================================================
+
+
 class BaseDynamicLayoutNode(Node):
-    
+
     default_input_type = 'TGR_SKT_Layout'
-    
+
     def update(self):
         if not self.inputs:
             return
-        
+
         if self.inputs[-1].is_linked:
             new_index = len(self.inputs) + 1
-            self.inputs.new(self.default_input_type, f"Item {new_index:03d}")
-        
+            self.inputs.new(self.default_input_type, f"Item {new_index:02d}")
+
         while len(self.inputs) > 1 and not self.inputs[-2].is_linked:
             self.inputs.remove(self.inputs[-1])
 
@@ -360,14 +933,16 @@ class TGR_LY_ND_Row(BaseDynamicLayoutNode):
     bl_idname = "TGR_LY_ND_Row"
     bl_label = "Row"
     bl_icon = 'ALIGN_JUSTIFY'
-    
-    align: bpy.props.BoolProperty(name="Align", default=False, description="Align items in the row", update=compile_rig_ui)
-    height: bpy.props.IntProperty(name="Height", default=0, min=0, description="Height of the row (0 for automatic)", update=compile_rig_ui)
-    
+
+    align: BoolProperty(name="Align", default=False,
+                        description="Align items in the row", update=compile_panels)
+    height: IntProperty(name="Height", default=0, min=0,
+                        description="Height of the row (0 for automatic)", update=compile_panels)
+
     def init(self, context):
         self.outputs.new('TGR_SKT_Layout', "Layout")
-        self.inputs.new('TGR_SKT_Layout', "Item 001")
-    
+        self.inputs.new('TGR_SKT_Layout', "Item 01")
+
     def draw_buttons(self, context, layout):
         layout.prop(self, "align", text="Align", toggle=True)
         layout.prop(self, "height", text="Height")
@@ -377,23 +952,26 @@ class TGR_LY_ND_Column(BaseDynamicLayoutNode):
     bl_idname = "TGR_LY_ND_Column"
     bl_label = "Column"
     bl_icon = 'ALIGN_JUSTIFY'
-    
-    align: bpy.props.BoolProperty(name="Align", default=False, description="Align items in the column", update=compile_rig_ui)
-    height: bpy.props.IntProperty(name="Height", default=0, min=0, description="Height of the column (0 for automatic)", update=compile_rig_ui)
-    
+
+    align: BoolProperty(name="Align", default=False,
+                        description="Align items in the column", update=compile_panels)
+    height: IntProperty(name="Height", default=0, min=0,
+                        description="Height of the column (0 for automatic)", update=compile_panels)
+
     def init(self, context):
         self.outputs.new('TGR_SKT_Layout', "Layout")
         self.inputs.new('TGR_SKT_Layout', "Item 001")
-    
+
     def draw_buttons(self, context, layout):
         layout.prop(self, "align", text="Align", toggle=True)
         layout.prop(self, "height", text="Height")
+
 
 class TGR_LY_ND_Box(BaseDynamicLayoutNode):
     bl_idname = "TGR_LY_ND_Box"
     bl_label = "Box"
     bl_icon = 'ALIGN_JUSTIFY'
-    
+
     def init(self, context):
         self.outputs.new('TGR_SKT_Layout', "Layout")
         self.inputs.new('TGR_SKT_Layout', "Item 001")
@@ -404,14 +982,14 @@ class TGR_LY_ND_Split(Node):
     bl_label = "Split"
     bl_icon = 'ALIGN_JUSTIFY'
 
-    factor: bpy.props.FloatProperty(name="Factor",
-                                    default=0.5,
-                                    min=0.0,
-                                    max=1.0,
-                                    subtype='FACTOR',
-                                    description="Width ratio of the left side (0.0 for auto-balance)",
-                                    update=compile_rig_ui)
-    
+    factor: FloatProperty(name="Factor",
+                          default=0.5,
+                          min=0.0,
+                          max=1.0,
+                          subtype='FACTOR',
+                          description="Width ratio of the left side (0.0 for auto-balance)",
+                          update=compile_panels)
+
     def init(self, context):
         self.outputs.new('TGR_SKT_Layout', "Layout")
         self.inputs.new('TGR_SKT_Layout', "Item 001")
@@ -420,31 +998,32 @@ class TGR_LY_ND_Split(Node):
     def draw_buttons(self, context, layout):
         layout.prop(self, "factor", text="Factor")
 
+
 class TGR_LY_ND_Grid(BaseDynamicLayoutNode):
     bl_idname = "TGR_LY_ND_Grid"
     bl_label = "Grid"
     bl_icon = 'ALIGN_JUSTIFY'
 
-    columns: bpy.props.IntProperty(
+    columns: IntProperty(
         name="Columns",
         default=2,
         min=0,
         description="Number of columns (0 for auto-fit)",
-        update=compile_rig_ui
+        update=compile_panels
     )
-    even_columns: bpy.props.BoolProperty(
+    even_columns: BoolProperty(
         name="Even Columns",
         default=True,
         description="Keep all the columns with the same width",
-        update=compile_rig_ui
+        update=compile_panels
     )
-    align: bpy.props.BoolProperty(
+    align: BoolProperty(
         name="Align",
         default=False,
         description="Remove spaces between layout items",
-        update=compile_rig_ui
+        update=compile_panels
     )
-    
+
     def init(self, context):
         self.outputs.new('TGR_SKT_Layout', "Layout")
         self.inputs.new('TGR_SKT_Layout', "Item 001")
@@ -459,156 +1038,158 @@ class TGR_LY_ND_Empty(Node):
     bl_idname = "TGR_LY_ND_Empty"
     bl_label = "Empty"
     bl_icon = 'ALIGN_JUSTIFY'
-    
+
     def init(self, context):
         self.outputs.new('TGR_SKT_Layout', "Layout")
 
+
+_PANEL_ENUM_CACHE: list[tuple[str, str, str]] = []
 
 class TGR_LY_ND_Panel(BaseDynamicLayoutNode):
     bl_idname = "TGR_LY_ND_Panel"
     bl_label = "Panel"
     bl_icon = 'ALIGN_JUSTIFY'
-    
+
     def _get_panel_enum_items(self, context):
         """Dynamically generate enum items based on the panels available in the current UI tree"""
+        global _PANEL_ENUM_CACHE
         items = [("NONE", "None", "No parent panel")]
-        ui_node_tree = None
-        for node_group in bpy.data.node_groups:
-            if isinstance(node_group, TGR_NT_UI):
-                ui_node_tree = node_group
-                break
-        if ui_node_tree:
-            for node in ui_node_tree.nodes:
+        if self.id_data:
+            for node in self.id_data.nodes:
                 if isinstance(node, TGR_LY_ND_Panel) and node != self:
-                    items.append((node.name, node.name, ""))
-        return items
+                    items.append((node.name, node.panel_name.strip(), ""))
+        _PANEL_ENUM_CACHE = items
+        return _PANEL_ENUM_CACHE
+
+    panel_name: StringProperty(name="Panel Name", default="",
+                         description="Name of the panel", update=compile_panels)
+    parent: EnumProperty(name="Parent Panel", items=_get_panel_enum_items,
+                         description="Parent panel for nesting (optional)", update=compile_panels)
+    index: IntProperty(name="Position Index", default=0, update=compile_panels)
     
-    name: bpy.props.StringProperty(name="Panel Name", default="", description="Name of the panel", update=compile_rig_ui)
-    parent: bpy.props.EnumProperty(name="Parent Panel", items=_get_panel_enum_items, description="Parent panel for nesting (optional)", update=compile_rig_ui)
+    @property
+    def parent_node(self) -> Node | None:
+        if self.parent and self.parent != "NONE" and self.id_data:
+            node = self.id_data.nodes.get(self.parent)
+            if node and node.bl_idname == "TGR_LY_ND_Panel" and node != self:
+                return node
+        return None
     
+    @property
+    def script_parent_id(self) -> str:
+        return self.parent_node.script_class_name if self.parent_node else ""
+    
+    @property
+    def script_class_name(self) -> str:
+        clean_current_name = clean_name(self.panel_name.strip())
+        if self.parent_node:
+            clean_parent_name = clean_name(self.parent_node.panel_name.strip())
+            return f"TGR_PT_{clean_parent_name}_{clean_current_name}"[:63]
+        return f"TGR_PT_{clean_current_name}"[:63]
+
     def init(self, context):
-        self.inputs.new('TGR_SKT_Layout', "Item 001")
-    
+        self.inputs.new('TGR_SKT_Layout', "Item 01")
+
     def draw_buttons(self, context, layout):
-        layout.prop(self, "name", text="", placeholder="Panel Name")
+        layout.prop(self, "panel_name", text="", placeholder="Panel Name")
         layout.prop(self, "parent", text="Parent Panel")
+        layout.prop(self, "index", text="Position Index")
 
 
 class TGR_LY_ND_Separator(Node):
     bl_idname = "TGR_LY_ND_Separator"
     bl_label = "Separator"
     bl_icon = 'ALIGN_JUSTIFY'
-    
+
     def init(self, context):
         self.outputs.new('TGR_SKT_Layout', "Layout")
+
 
 class TGR_LY_ND_Prop(Node):
     bl_idname = "TGR_LY_ND_Prop"
-    bl_label = "PG Property"
+    bl_label = "Layout Prop"
     bl_icon = 'ALIGN_JUSTIFY'
-    
-    def _draw_float(self, context, layout):
-        layout.prop(self, "property_name", text="Property")
-        layout.prop(self, "use_slider", text="Use Slider")
-    
-    def _draw_boolean(self, context, layout):
-        layout.prop(self, "property_name", text="Property")
-        layout.prop(self, "toggle", text="Toggle")
-        layout.prop(self, "invert_boolean", text="Invert Boolean")
-    
-    def _draw_default(self, context, layout):
-        layout.prop(self, "property_name", text="Property")
-    
-    def _get_property_enum_items(self, context):
-        """Dynamically generate enum items based on the property nodes available in the data tree"""
-        items = []
-        node_tree = None
-        for node_group in bpy.data.node_groups:
-            if isinstance(node_group, TGR_NT_UI):
-                node_tree = node_group
-                break
-        if node_tree:
-            for node in node_tree.nodes:
-                if isinstance(node, (TGR_ND_Float, TGR_ND_Integer, TGR_ND_String, TGR_ND_Boolean, TGR_ND_Vector, TGR_ND_Color, TGR_ND_Enum, TGR_ND_Object)):
-                    # Don't add to the enum if they are not linked to the Property Group node
-                    if not any(isinstance(link.to_node, TGR_DT_ND_PropertyGroup) for link in node.outputs[0].links):
-                        continue
-                    items.append((node.name, node.name, ""))
-        return items
-    
-    @property
-    def current_node(self) -> Node:
-        node_tree = None
-        for node_group in bpy.data.node_groups:
-            if isinstance(node_group, TGR_NT_UI):
-                node_tree = node_group
-                break
-        if node_tree:
-            for node in node_tree.nodes:
-                if node.name == self.property_name and node.outputs and node.outputs[0].is_linked:
-                    return node
-        return None
-    
-    @property
-    def prop_type(self):
-        return type(self.current_node)
 
-    @property
-    def prop_values(self) -> dict:
-        values = {'name': self.current_node.name}
+    def _input_exists(self, option: str) -> bool:
+        return any(input_socket.name == option for input_socket in self.inputs[2:])
 
-        if self.prop_type in (TGR_ND_Float, TGR_ND_Integer, TGR_ND_Vector):
-            values['slider'] = self.use_slider
-        elif self.prop_type == TGR_ND_Boolean:
-            values['toggle'] = self.toggle
-            values['invert_checkbox'] = self.invert_boolean
+    def _clean_inputs(self) -> None:
+        to_remove = [socket.name for socket in self.inputs[2:]]
+        for input_name in to_remove:
+            self.inputs.remove(self.inputs[input_name])
 
-        return values
+    def _update_inputs(self, node: Node):
 
-    property_name: bpy.props.EnumProperty(name="Property", items=_get_property_enum_items, update=compile_rig_ui)
-    alias: bpy.props.StringProperty(name="Alias", default="", description="Alias for the property", update=compile_rig_ui)
-    # Float, Int
-    use_slider: bpy.props.BoolProperty(name="Use Slider", default=False, description="Display a slider for numeric properties", update=compile_rig_ui)
-    subtype: bpy.props.EnumProperty(name="Unit",
-                                 items=[
-                                     ('NONE', "None", "No subtype"),
-                                     ('LENGTH', "Length", "Display as length"),
-                                     ('ANGLE', "Angle", "Display as angle"),
-                                     ('TIME', "Time", "Display as time"),
-                                     ('PERCENTAGE', "Percentage", "Display as percentage"),
-                                     ('FACTOR', "Factor", "Display as factor"),
-                                     ('PIXELS', "Pixels", "Display as pixels"),],
-                                 default='NONE', description="Subtype to display for numeric properties",
-                                 update=compile_rig_ui)
-    
-    # Boolean
-    toggle: bpy.props.BoolProperty(name="Toggle", default=False, description="Display boolean property as a toggle button", update=compile_rig_ui)
-    invert_boolean: bpy.props.BoolProperty(name="Invert Boolean", default=False, description="Invert the value of the boolean property", update=compile_rig_ui)
+        if node is None:
+            self._clean_inputs()
+            return
 
-    
-    def init(self, context):
-        self.outputs.new('TGR_SKT_Layout', "Layout")
-    
-    def draw_buttons(self, context, layout):
-        layout.prop(self, "alias", text="", placeholder="Alias")
-        
-        property_type = self.prop_type
-        if property_type == TGR_ND_Float:
-            self._draw_float(context, layout)
-        elif property_type == TGR_ND_Integer:
-            self._draw_float(context, layout)
-        elif property_type == TGR_ND_Vector:
-            self._draw_float(context, layout)
-        elif property_type == TGR_ND_Boolean:
-            self._draw_boolean(context, layout)
+        input_options = {
+            "FLOAT": {"Slider": "NodeSocketBool"},
+            "INT": {"Slider": "NodeSocketBool"},
+            "BOOL": {"Toggle": "NodeSocketBool", "Invert Checkbox": "NodeSocketBool"},
+            "STR": {"Placeholder": "NodeSocketString"},
+            "FLOAT_ARRAY": {"Slider": "NodeSocketBool"},
+            "INT_ARRAY": {"Slider": "NodeSocketBool"},
+            "BOOL_ARRAY": {"Toggle": "NodeSocketBool", "Invert Checkbox": "NodeSocketBool"},
+            "TGR_PF_ND_Float": {"Slider": "NodeSocketBool"},
+            "TGR_PF_ND_Vector": {"Slider": "NodeSocketBool"},
+            "TGR_PF_ND_Color": {},
+            "TGR_PF_ND_Int": {"Slider": "NodeSocketBool"},
+            "TGR_PF_ND_Bool": {"Toggle": "NodeSocketBool", "Invert Checkbox": "NodeSocketBool"},
+            "TGR_PF_ND_String": {"Placeholder": "NodeSocketString"},
+            "TGR_PF_ND_Object": {"Placeholder": "NodeSocketString"},
+            "TGR_PF_ND_Enum": {},
+        }
+
+        option_key: str | None = None
+        if node.bl_idname == "TGR_LY_ND_CustomProp":
+            option_key = node.prop_type
         else:
-            self._draw_default(context, layout)
+            option_key = node.bl_idname
+
+        if not input_options.get(option_key):
+            self._clean_inputs()
+            return
+
+        for option, node_type in input_options[option_key].items():
+            if self._input_exists(option):
+                continue
+            self.inputs.new(node_type, option)
+
+        for input_socket in self.inputs[2:]:
+            if input_socket.name not in input_options[option_key]:
+                self.inputs.remove(input_socket)
+
+    def update(self):
+        prop_input = self.inputs.get("Prop")
+        if not prop_input.is_linked or prop_input.links[0].from_socket.bl_idname != "TGR_SKT_Property":
+            for input_socket in self.inputs[2:]:
+                self.inputs.remove(input_socket)
+            return
+
+        source_node = None
+        if prop_input.links[0].from_node.bl_idname == "TGR_LY_ND_CustomProp":
+            source_node = prop_input.links[0].from_node
+        elif prop_input.links[0].from_node.bl_idname == "TGR_PF_ND_Get_Property":
+            source_node = prop_input.links[0].from_node.current_node
+
+        if source_node:
+            self._update_inputs(source_node)
+
+    def init(self, context):
+        self.inputs.new('TGR_SKT_Property', "Prop")
+        self.inputs.new('NodeSocketString', "Text")
+        self.outputs.new('TGR_SKT_Layout', "Layout")
 
 
 def update_custom_prop(self, context):
-    prop = self._property_get()
-    self._relink_if_possible(self._socket_type_get(prop))
-    compile_rig_ui(self, context)
+    for link in self.outputs[0].links:
+        if link.to_node.bl_idname == "TGR_LY_ND_Prop":
+            link.to_node.update()
+
+    compile_panels(self, context)
+
 
 class TGR_LY_ND_CustomProp(Node):
     bl_idname = "TGR_LY_ND_CustomProp"
@@ -630,227 +1211,81 @@ class TGR_LY_ND_CustomProp(Node):
                     if not prop_name.startswith("_"):
                         items.append((prop_name, prop_name, ""))
 
-                for prop_name in target.data.keys():
-                    if not prop_name.startswith("_"):
-                        items.append((prop_name, prop_name, ""))
         return items
 
-    alias: bpy.props.StringProperty(name="Alias", default="", description="Alias for the custom property", update=update_custom_prop)
-    target: bpy.props.PointerProperty(name="Target Object", type=bpy.types.Object, description="Object that contains the custom property", update=update_custom_prop)
-    subtarget: bpy.props.StringProperty(name="Bone", default="", description="Name of the bone that contains the custom property (optional)", update=update_custom_prop)
-    property_name: bpy.props.EnumProperty(name="Custom Property", items=_get_custom_property_enum_items, description="Custom property to display in the UI", update=update_custom_prop)
-    # Float, Int
-    use_slider: bpy.props.BoolProperty(name="Use Slider", default=False, description="Display a slider for numeric properties", update=compile_rig_ui)
-    subtype: bpy.props.EnumProperty(name="Unit",
-                                    items=[
-                                        ('NONE', "None", "No subtype"),
-                                        ('LENGTH', "Length", "Display as length"),
-                                        ('ANGLE', "Angle", "Display as angle"),
-                                        ('TIME', "Time", "Display as time"),
-                                        ('PERCENTAGE', "Percentage", "Display as percentage"),
-                                        ('FACTOR', "Factor", "Display as factor"),
-                                        ('PIXELS', "Pixels", "Display as pixels"),],
-                                    default='NONE', description="Subtype to display for numeric properties",
-                                    update=compile_rig_ui)
-    
-    # Boolean
-    toggle: bpy.props.BoolProperty(name="Toggle", default=False, description="Display boolean property as a toggle button", update=compile_rig_ui)
-    invert_boolean: bpy.props.BoolProperty(name="Invert Boolean", default=False, description="Invert the value of the boolean property", update=compile_rig_ui)
-    
-    # Vector
-    orientation: bpy.props.EnumProperty(name="Orientation",
-                                        items=[
-                                            ('HORIZONTAL', "Horizontal", "Arrange vector components horizontally"),
-                                            ('VERTICAL', "Vertical", "Arrange vector components vertically")],
-                                        default='HORIZONTAL',
-                                        update=compile_rig_ui)
-    
-    def init(self, context):
-        self.outputs.new('TGR_SKT_Any', "Value")
+    target: PointerProperty(name="Target Object", type=bpy.types.Object,
+                            description="Object that contains the custom property", update=update_custom_prop)
+    subtarget: StringProperty(
+        name="Bone", default="", description="Name of the bone that contains the custom property (optional)", update=update_custom_prop)
+    property_name: EnumProperty(name="Custom Property", items=_get_custom_property_enum_items,
+                                description="Custom property to display in the UI", update=update_custom_prop)
 
-    def _property_get(self):
-        prop = None
-        if self.subtarget:
-            prop = self.target.pose.bones[self.subtarget][self.property_name]
-        else:
-            try:
-                if self.target:
-                    prop = self.target[self.property_name]
-            except KeyError:
-                prop = self.target.data[self.property_name]
+    def _get_prop(self):
+        if not self.target:
+            return
 
-        return prop
-
-    def _socket_type_get(self, value):
-        if isinstance(value, bool):
-            return "NodeSocketBool"
-        if isinstance(value, int):
-            return "NodeSocketInt"
-        if isinstance(value, float):
-            return "NodeSocketFloat"
-        if isinstance(value, str):
-            return "NodeSocketString"
-        if isinstance(value, (tuple, list)):
-            return "NodeSocketVector"
-        return "TGR_SKT_Any"
-
-    def _relink_if_possible(self, socket_type):
-        if self.outputs and self.outputs[0].bl_idname != socket_type:
-            links = [(link.to_socket, link.from_socket) for link in self.outputs[0].links]
-            self.outputs.remove(self.outputs[0])
-
-            output = self.outputs.new(socket_type, "Value")
-
-            # Reconnect only if the new socket is compatible.
-            for to_socket, from_socket in links:
-                try:
-                    self.id_data.links.new(output, to_socket)
-                except RuntimeError:
-                    pass
-
-    def _draw_float(self, context, layout):
-        layout.prop(self, "use_slider", text="Use Slider")
-        layout.prop(self, "subtype", text="Subtype")
-        
-    def _draw_boolean(self, context, layout):
-        layout.prop(self, "toggle", text="Toggle")
-        layout.prop(self, "invert_boolean", text="Invert Boolean")
-    
-    def _draw_vector(self, context, layout):
-        layout.prop(self, "subtype", text="Subtype")
-        layout.prop(self, "orientation", text="Orientation")
-
-    def draw_buttons(self, context, layout):
-        layout.prop(self, "alias", text="", placeholder="Alias")
-        layout.prop(self, "target", text="", placeholder="Target Object")
-        if self.target and self.target.type == 'ARMATURE':
-            layout.prop_search(self, "subtarget", self.target.data, "bones", text="", icon='BONE_DATA')
-        layout.prop(self, "property_name", text="", placeholder="Property Name")
-
-        skt_type = self._socket_type_get(self._property_get())
-
-        if skt_type == "NodeSocketFloat":
-            self._draw_float(context, layout)
-        elif skt_type == "NodeSocketInt":
-            self._draw_float(context, layout)
-        elif skt_type == "NodeSocketBool":
-            self._draw_boolean(context, layout)
-        elif skt_type == "NodeSocketVector":
-            self._draw_vector(context, layout)
-
-
-
-def update_value_node(self, context):
-    socket_type = ""
-    match self.value_type:
-        case 'STRING':
-            socket_type = "NodeSocketString"
-        case 'FLOAT':
-            socket_type = "NodeSocketFloat"
-        case 'INTEGER':
-            socket_type = "NodeSocketInt"
-        case 'BOOL':
-            socket_type = "NodeSocketBool"
-        case _:
-            socket_type = "TGR_SKT_Any"
-
-    self._relink_if_possible(socket_type)
-    compile_rig_ui(self, context)
-
-
-class TGR_LY_ND_Value(Node):
-    bl_idname = "TGR_LY_ND_Value"
-    bl_label = "Value"
-    bl_icon = 'ALIGN_JUSTIFY'
-
-    value_type: bpy.props.EnumProperty(name="Value Type", items=[('STRING', 'String', 'Set value type to String'),
-                                                                 ('FLOAT', 'Float', 'Set value type to Float'),
-                                                                 ('INTEGER', 'Integer', 'Set value type to Integer'),
-                                                                 ('BOOL', 'Bool', 'Set value type to Bool')],
-                                                          default='STRING',
-                                                          update=update_value_node)
-
-    string_value: bpy.props.StringProperty(name="Value", update=compile_rig_ui)
-    float_value: bpy.props.FloatProperty(name="Value", update=compile_rig_ui)
-    int_value: bpy.props.IntProperty(name="Value", update=compile_rig_ui)
-    bool_value: bpy.props.BoolProperty(name="Value", update=compile_rig_ui)
+        if self.target.type != 'ARMATURE' or (self.target.type == 'ARMATURE' and not self.subtarget):
+            return self.target.get(self.property_name)
+        bone = self.target.pose.bones.get(self.subtarget)
+        return bone.get(self.property_name) if bone else None
 
     @property
-    def value(self):
-        match self.value_type:
-            case 'STRING':
-                return self.string_value
-            case 'FLOAT':
-                return self.float_value
-            case 'INTEGER':
-                return self.int_value
-            case 'BOOL':
-                return self.bool_value
+    def prop_type(self) -> str | None:
+        prop = self._get_prop()
 
-    def _relink_if_possible(self, socket_type):
-        if self.outputs and self.outputs[0].bl_idname != socket_type:
-            links = [(link.to_socket, link.from_socket) for link in self.outputs[0].links]
-            self.outputs.remove(self.outputs[0])
+        if isinstance(prop, IDPropertyArray):
+            if prop.typecode in {"f", "d"}:
+                return 'FLOAT_ARRAY'
+            if prop.typecode == "i":
+                return 'INT_ARRAY'
+            if prop.typecode == "b":
+                return 'BOOL_ARRAY'
 
-            output = self.outputs.new(socket_type, "Value")
+        if isinstance(prop, float):
+            return 'FLOAT'
+        if isinstance(prop, bool):
+            return 'BOOL'
+        if isinstance(prop, int):
+            return 'INT'
+        if isinstance(prop, str):
+            return 'STR'
 
-            # Reconnect only if the new socket is compatible.
-            for to_socket, from_socket in links:
-                try:
-                    self.id_data.links.new(output, to_socket)
-                except RuntimeError:
-                    pass
-
-    def _draw_string(self, context, layout):
-        layout.prop(self, "string_value", text="", placeholder="Text")
-
-    def _draw_float(self, context, layout):
-        layout.prop(self, "float_value", text="")
-
-    def _draw_integer(self, context, layout):
-        layout.prop(self, "int_value", text="")
-
-    def _draw_bool(self, context, layout):
-        layout.prop(self, "bool_value", text="True" if self.bool_value else "False", toggle=True)
+        return None
 
     def init(self, context):
-        self.outputs.new('TGR_SKT_Any', "Value")
+        self.outputs.new('TGR_SKT_Property', "Prop")
+        self.outputs.new('NodeSocketString', "Name")
 
     def draw_buttons(self, context, layout):
-        layout.prop(self, "value_type", text='')
-        match self.value_type:
-            case 'STRING':
-                self._draw_string(context, layout)
-            case 'FLOAT':
-                self._draw_float(context, layout)
-            case 'INTEGER':
-                self._draw_integer(context, layout)
-            case 'BOOL':
-                self._draw_bool(context, layout)
-            case _:
-                pass
+        layout.prop(self, "target", text="", placeholder="Target Object")
+        if self.target and self.target.type == 'ARMATURE':
+            layout.prop_search(self, "subtarget", self.target.data,
+                               "bones", text="", icon='BONE_DATA')
+        layout.prop(self, "property_name", text="",
+                    placeholder="Property Name")
+
 
 class TGR_LY_ND_Label(Node):
     bl_idname = "TGR_LY_ND_Label"
     bl_label = "Label"
     bl_icon = 'ALIGN_JUSTIFY'
 
-    use_icon: bpy.props.BoolProperty(
+    use_icon: BoolProperty(
         name="Use Icon",
         default=False,
-        update=compile_rig_ui
+        update=compile_panels
     )
-    icon: bpy.props.EnumProperty(
+    icon: EnumProperty(
         name="Icon",
         description="Select an icon to be used",
         items=tuple(BLENDER_ICONS),
-        update=compile_rig_ui
+        update=compile_panels
     )
-    
+
     def init(self, context):
         self.inputs.new('NodeSocketString', "Text")
         self.outputs.new('TGR_SKT_Layout', "Layout")
-    
+
     def draw_buttons(self, context, layout):
         layout.prop(self, "use_icon", toggle=True)
         if self.use_icon:
@@ -862,10 +1297,14 @@ class TGR_LY_ND_BoneCollection(Node):
     bl_label = "Bone Collection"
     bl_icon = 'ALIGN_JUSTIFY'
 
-    use_visibility: bpy.props.BoolProperty(name="Use Visibility", default=True, update=compile_rig_ui)
-    use_solo: bpy.props.BoolProperty(name="Use Solo", default=False, update=compile_rig_ui)
-    use_alias: bpy.props.BoolProperty(name="Use Alias", default=False, update=compile_rig_ui)
-    alias: bpy.props.StringProperty(name="Alias", default="", description="Alias for the bone collection", update=compile_rig_ui)
+    use_visibility: BoolProperty(
+        name="Use Visibility", default=True, update=compile_panels)
+    use_solo: BoolProperty(
+        name="Use Solo", default=False, update=compile_panels)
+    use_alias: BoolProperty(
+        name="Use Alias", default=False, update=compile_panels)
+    alias: StringProperty(name="Alias", default="",
+                          description="Alias for the bone collection", update=compile_panels)
 
     def _get_bone_collection_items(self, context):
         """Dynamically generate enum items based on the bone collections available in the armature"""
@@ -875,14 +1314,15 @@ class TGR_LY_ND_BoneCollection(Node):
             for collection in obj.data.collections_all:
                 items.append((collection.name, collection.name, ""))
         return items
-    
-    collection_name: bpy.props.EnumProperty(name="Bone Collection", items=_get_bone_collection_items, update=compile_rig_ui)
-    
+
+    collection_name: EnumProperty(
+        name="Bone Collection", items=_get_bone_collection_items, update=compile_panels)
+
     def init(self, context):
         self.outputs.new('TGR_SKT_Layout', "Layout")
         self.outputs.new('NodeSocketBool', "Is Visible")
         self.outputs.new('NodeSocketBool', "Is Solo")
-    
+
     def draw_buttons(self, context, layout):
         layout.prop(self, "collection_name", text="")
         layout.prop(self, "use_alias", text="Use Alias", toggle=True)
@@ -892,19 +1332,55 @@ class TGR_LY_ND_BoneCollection(Node):
         row.prop(self, "use_visibility", text="Use Visibility", toggle=True)
         row.prop(self, "use_solo", text="Use Solo", toggle=True)
 
+
+class TGR_LY_ND_Operator(Node):
+    bl_idname = "TGR_LY_ND_Operator"
+    bl_label = "Layout Operator"
+    bl_icon = "ALIGN_JUSTIFY"
+    
+    use_icon: BoolProperty(
+        name="Use Icon",
+        default=False,
+        update=compile_panels,
+    )
+    icon: EnumProperty(
+        name="Icon",
+        description="Select an icon for the operator button",
+        items=tuple(BLENDER_ICONS),
+        update=compile_panels,
+    )
+    
+    def init(self, context):
+        self.inputs.new("TGR_SKT_Executable", "Operator")
+        text_socket = self.inputs.new("NodeSocketString", "Text")
+        text_socket.default_value = ""
+        depress_socket = self.inputs.new("NodeSocketBool", "Depress")
+        depress_socket.default_value = False
+        emboss_socket = self.inputs.new("NodeSocketBool", "Emboss")
+        emboss_socket.default_value = True
+        
+        self.outputs.new("TGR_SKT_Layout", "Layout")
+    
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "use_icon", toggle=True)
+        if self.use_icon:
+            layout.template_icon_view(self, "icon", scale=2.0, scale_popup=2.0)
+
 # =========================================================
 # Flow Control Nodes
 # =========================================================
+
+
 class TGR_FC_ND_If(Node):
     bl_idname = "TGR_FC_ND_If"
     bl_label = "If"
     bl_icon = 'ALIGN_JUSTIFY'
 
-    default_condition: bpy.props.BoolProperty(name="Default Condition",
-                                              default=True,
-                                              description="Default condition for the If node when no input is connected",
-                                              update=compile_rig_ui)
-    
+    default_condition: BoolProperty(name="Default Condition",
+                                    default=True,
+                                    description="Default condition for the If node when no input is connected",
+                                    update=compile_panels)
+
     def init(self, context):
         self.inputs.new('NodeSocketBool', "Condition")
         self.inputs.new('TGR_SKT_Any', "True")
@@ -950,7 +1426,7 @@ class TGR_FC_ND_Compare(Node):
     bl_label = "Compare"
     bl_icon = 'ALIGN_JUSTIFY'
 
-    operation: bpy.props.EnumProperty(
+    operation: EnumProperty(
         name="Operation",
         items=[
             ('EQUAL', "Equal", ""),
@@ -962,13 +1438,13 @@ class TGR_FC_ND_Compare(Node):
             ('EXPRESSION', "Python Expression", ""),
         ],
         default='EQUAL',
-        update=compile_rig_ui
+        update=compile_panels
     )
-    expression: bpy.props.StringProperty(
+    expression: StringProperty(
         name="Expression",
         default="A == B",
         description="Python Expression using A and B as variables",
-        update=compile_rig_ui
+        update=compile_panels
     )
 
     def init(self, context):

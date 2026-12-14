@@ -1,37 +1,64 @@
 import bpy
 from bpy.types import NodeTree
-from ...node_tree_compilation import run_tgr_ui_generator
+from ...node_tree_compilation import run_tgr_ui_generator, get_tree_state
 
-_pending_compile_timers = {}
+_TREE_TOPOLOGY_CACHE: dict[int, dict[str, tuple]] = {}
 
+# Define which output socket types are allowed to plug into which input socket types
+ALLOWED_SOCKET_CONVERSIONS: dict[str, set[str]] = {
+    # Strict structural sockets (1-to-1 match only)
+    "TGR_SKT_Layout": {"TGR_SKT_Layout"},
+    "TGR_SKT_Executable": {"TGR_SKT_Executable"},
+    "TGR_SKT_EnumItem": {"TGR_SKT_EnumItem"},
 
-def _schedule_compile(armature, tree):
-    """Schedules a deferred compilation for the given node tree."""
-    tree_pointer = tree.as_pointer()
-    previous_timer = _pending_compile_timers.pop(tree_pointer, None)
+    # Property sockets accept TGR_SKT_Property
+    "TGR_SKT_Property": {
+        "TGR_SKT_Property",
+    },
 
-    if previous_timer and bpy.app.timers.is_registered(previous_timer):
-        bpy.app.timers.unregister(previous_timer)
+    # Wildcard socket (Compare A/B, If True/False)
+    "TGR_SKT_Any": {
+        "TGR_SKT_Any",
+        "TGR_SKT_Layout",
+        "TGR_SKT_Property",
+        "TGR_SKT_Enum",
+        "NodeSocketFloat",
+        "NodeSocketInt",
+        "NodeSocketString",
+        "NodeSocketBool",
+        "NodeSocketVector",
+        "NodeSocketColor",
+        "NodeSocketObject",
+    },
 
-    def compile_tree():
-        _pending_compile_timers.pop(tree_pointer, None)
+    # Implicit value conversions (like Blender's native nodes)
+    "NodeSocketFloat": {"NodeSocketFloat", "NodeSocketInt", "NodeSocketBool"},
+    "NodeSocketInt": {"NodeSocketInt", "NodeSocketFloat", "NodeSocketBool"},
+    "NodeSocketBool": {"NodeSocketBool", "NodeSocketInt", "NodeSocketFloat"},
+    "NodeSocketVector": {"NodeSocketVector", "NodeSocketColor", "NodeSocketFloat"},
+    "NodeSocketColor": {"NodeSocketColor", "NodeSocketVector"},
+    "NodeSocketString": {
+        "NodeSocketString",
+        "NodeSocketFloat",
+        "NodeSocketInt",
+        "NodeSocketBool",
+    },
+    "NodeSocketObject": {"NodeSocketObject"},
+}
 
-        target_tree = next(
-            (
-                candidate
-                for candidate in bpy.data.node_groups
-                if candidate.as_pointer() == tree_pointer
-            ),
-            None,
-        )
-        if target_tree is not None and target_tree.bl_idname == "TGR_NT_UI":
-            run_tgr_ui_generator(armature=armature, tree=target_tree)
+def is_socket_link_compatible(from_socket, to_socket) -> bool:
+    src = from_socket.bl_idname
+    dst = to_socket.bl_idname
 
-        return None  # Stop the timer
+    if src == dst:
+        return True
 
-    _pending_compile_timers[tree_pointer] = compile_tree
-    bpy.app.timers.register(compile_tree, first_interval=0.5)
+    # TGR_LY_ND_Prop's 'Prop' socket should ONLY accept TGR_SKT_Property (Get Property / Custom Prop),
+    # whereas TGR_PP_ND_PropertyGroup's 'Property XX' sockets accept TGR_PF_ND_* outputs.
+    if dst == "TGR_SKT_Property" and to_socket.node.bl_idname == "TGR_LY_ND_Prop":
+        return src == "TGR_SKT_Property"
 
+    return src in ALLOWED_SOCKET_CONVERSIONS.get(dst, set())
 
 class TGR_NT_UI(NodeTree):
     bl_idname = "TGR_NT_UI"
@@ -51,4 +78,74 @@ class TGR_NT_UI(NodeTree):
 
     def update(self):
         """Triggers every time a node is moved, added, connected, or edited."""
-        _schedule_compile(self.armature, self)
+        self._validate_links()
+        
+        tree_ptr = self.as_pointer()
+        prev_cache = _TREE_TOPOLOGY_CACHE.setdefault(tree_ptr, {})
+        tree_state = get_tree_state(self)
+        
+        pg_nodes = tuple(
+            node.name for node in self.nodes if node.bl_idname == "TGR_PP_ND_PropertyGroup"
+        )
+        
+        pg_links = tuple(
+            (link.from_node.name, link.from_socket.identifier,
+             link.to_node.name, link.to_socket.identifier)
+            for link in self.links
+            if link.is_valid and (
+                link.to_node.bl_idname == "TGR_PP_ND_PropertyGroup"
+                or link.to_node.bl_idname.startswith("TGR_PF_ND_")
+            )
+        )
+        
+        pg_signals = (pg_nodes, pg_links)
+        
+        panel_nodes = tuple(
+            node.name for node in self.nodes if node.bl_idname == "TGR_LY_ND_Panel"
+        )
+                
+        panel_links = tuple(
+            (link.from_node.name, link.from_socket.identifier,
+                link.to_node.name, link.to_socket.identifier)
+            for link in self.links
+            if link.is_valid and
+                link.to_node.bl_idname != "TGR_PP_ND_PropertyGroup"
+                and not link.to_node.bl_idname.startswith("TGR_PF_ND_")
+        )
+        
+        panel_socket_defaults = tuple(
+            (
+                node.name,
+                socket.identifier,
+                tuple(socket.default_value)
+                if hasattr(socket.default_value, "__len__") and not isinstance(socket.default_value, str)
+                else socket.default_value
+            )
+            for node in self.nodes
+            if node.bl_idname != "TGR_PP_ND_PropertyGroup" and not node.bl_idname.startswith("TGR_PF_ND_")
+            for socket in node.inputs
+            if not socket.is_linked and hasattr(socket, "default_value")
+        )
+        
+        panel_signals = (panel_nodes, panel_links, panel_socket_defaults)
+        
+        changed = False
+        if pg_signals != prev_cache.get("pg"):
+            prev_cache["pg"] = pg_signals
+            tree_state.set_dirty_sections("property_groups", "panels", "callbacks")
+            changed = True
+        
+        if panel_signals != prev_cache.get("panels"):
+            prev_cache["panels"] = panel_signals
+            tree_state.set_dirty_sections("panels")
+            changed = True
+
+        if changed:
+            run_tgr_ui_generator(self)
+
+    def _validate_links(self):
+        for link in list(self.links):
+            compatible = is_socket_link_compatible(link.from_socket, link.to_socket)
+            
+            if link.is_valid != compatible:
+                link.is_valid = compatible

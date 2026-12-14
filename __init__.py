@@ -22,6 +22,11 @@ node_categories = [
     TGR_NodeCategory("LAYOUT", "Layout", items=[
         NodeItem("TGR_LY_ND_Panel"),
         NodeItemCustom(draw=tgr_node_separator),
+        NodeItem("TGR_LY_ND_Label"),
+        NodeItem("TGR_LY_ND_Prop"),
+        NodeItem("TGR_LY_ND_Operator"),
+        NodeItem("TGR_LY_ND_BoneCollection"),
+        NodeItemCustom(draw=tgr_node_separator),
         NodeItem("TGR_LY_ND_Row"),
         NodeItem("TGR_LY_ND_Column"),
         NodeItem("TGR_LY_ND_Box"),
@@ -32,32 +37,37 @@ node_categories = [
         NodeItem("TGR_LY_ND_Separator"),
     ]),
 
-    TGR_NodeCategory("DATA", "Data", items=[
-        NodeItem("TGR_DT_ND_PropertyGroup"),
-        NodeItem("TGR_LY_ND_Prop"),
+    TGR_NodeCategory("PROPERTY", "Property", items=[
+        NodeItem("TGR_PP_ND_PropertyGroup"),
+        NodeItem("TGR_PF_ND_Get_Property"),
+        NodeItem("TGR_LY_ND_CustomProp"),
         NodeItemCustom(draw=tgr_node_separator),
-        NodeItem("TGR_ND_Float"),
-        NodeItem("TGR_ND_Integer"),
-        NodeItem("TGR_ND_String"),
-        NodeItem("TGR_ND_Boolean"),
-        NodeItem("TGR_ND_Vector"),
-        NodeItem("TGR_ND_Color"),
+        NodeItem("TGR_PF_ND_Float"),
+        NodeItem("TGR_PF_ND_Int"),
+        NodeItem("TGR_PF_ND_String"),
+        NodeItem("TGR_PF_ND_Bool"),
+        NodeItem("TGR_PF_ND_Vector"),
+        NodeItem("TGR_PF_ND_Color"),
         NodeItemCustom(draw=tgr_node_separator),
-        NodeItem("TGR_ND_Enum"),
-        NodeItem("TGR_ND_EnumItem"),
+        NodeItem("TGR_PF_ND_Enum"),
+        NodeItem("TGR_PF_ND_EnumItem"),
         NodeItemCustom(draw=tgr_node_separator),
-        NodeItem("TGR_ND_Object"),
-        NodeItem("TGR_LY_ND_CustomProp")
+        NodeItem("TGR_PF_ND_Object"),
     ]),
-    
-    TGR_NodeCategory("ELEMENTS", "Elements", items=[
-        NodeItem("TGR_LY_ND_BoneCollection"),
-        NodeItem("TGR_LY_ND_Label"),
+
+    TGR_NodeCategory("VALUE", "Value", items=[
+        NodeItem("TGR_VL_ND_Float"),
+        NodeItem("TGR_VL_ND_Int"),
+        NodeItem("TGR_VL_ND_String"),
+        NodeItem("TGR_VL_ND_Bool"),
+        NodeItem("TGR_VL_ND_Float_Vector"),
+        NodeItem("TGR_VL_ND_Int_Vector"),
+        NodeItem("TGR_VL_ND_Color"),
     ]),
 
     TGR_NodeCategory("EXECUTABLE", "Executable", items=[
-        NodeItem("TGR_EX_Operator"),
-        NodeItem("TGR_EX_Callback"),
+        NodeItem("TGR_EX_ND_Operator"),
+        NodeItem("TGR_EX_ND_Callback"),
     ]),
 
     TGR_NodeCategory("FLOW_CONTROL", "Flow Control", items=[
