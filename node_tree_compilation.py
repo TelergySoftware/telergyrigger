@@ -429,9 +429,8 @@ class PanelCompiler(Compiler):
                 for socket in node.inputs:
                     if socket.is_linked:
                         linked_node = socket.links[0].from_node
-                        child_level = level if linked_node.bl_idname != "TGR_LY_ND_Row" else level + 1
                         self._compile_layout_node(
-                            writer, linked_node, var, child_level)
+                            writer, linked_node, var, level + 1)
 
             case "TGR_LY_ND_Column":
                 var = f"col_{level}"
@@ -442,9 +441,8 @@ class PanelCompiler(Compiler):
                 for socket in node.inputs:
                     if socket.is_linked:
                         linked_node = socket.links[0].from_node
-                        child_level = level if linked_node.bl_idname != "TGR_LY_ND_Column" else level + 1
                         self._compile_layout_node(
-                            writer, linked_node, var, child_level)
+                            writer, linked_node, var, level + 1)
 
             case "TGR_LY_ND_Box":
                 var = f"box_{level}"
@@ -452,9 +450,8 @@ class PanelCompiler(Compiler):
                 for socket in node.inputs:
                     if socket.is_linked:
                         linked_node = socket.links[0].from_node
-                        child_level = level if linked_node.bl_idname != "TGR_LY_ND_Box" else level + 1
                         self._compile_layout_node(
-                            writer, linked_node, var, child_level)
+                            writer, linked_node, var, level + 1)
 
             case "TGR_LY_ND_Grid":
                 var = f"grid_{level}"
@@ -462,9 +459,8 @@ class PanelCompiler(Compiler):
                 for socket in node.inputs:
                     if socket.is_linked:
                         linked_node = socket.links[0].from_node
-                        child_level = level if linked_node.bl_idname != "TGR_LY_ND_Grid" else level + 1
                         self._compile_layout_node(
-                            writer, linked_node, var, child_level)
+                            writer, linked_node, var, level + 1)
 
             case "TGR_LY_ND_Split":
                 if not (node.inputs[0].is_linked and node.inputs[1].is_linked):
