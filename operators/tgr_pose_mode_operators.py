@@ -206,7 +206,7 @@ class TGR_OT_IsolateBone(bpy.types.Operator):
             return False
         is_armature = context.object.type == 'ARMATURE'
         is_pose_mode = context.mode == 'POSE'
-        if not (bones_selected := context.selected_pose_bones):
+        if not context.selected_pose_bones:
             cls.poll_message_set("At least one bone must be selected")
             return False
         return is_armature and is_pose_mode
@@ -237,9 +237,10 @@ class TGR_OT_IsolateBone(bpy.types.Operator):
         ctrl_prefix = preferences.ctrl_prefix + preferences.separator
         mch_prefix = preferences.mch_prefix + preferences.separator
         collections = context.object.tgr_props.armature.data.collections_all
+        armature = context.active_object
         # Check if at least one bone is selected
         if not context.selected_pose_bones:
-            self.report({"WARNING"}, "No bones selected")
+            self.report({"ERROR"}, "No bones selected")
             return {"CANCELLED"}
 
         # Change the mode to edit mode
@@ -248,6 +249,15 @@ class TGR_OT_IsolateBone(bpy.types.Operator):
         # Bones dictionary
         bone_parties_names = {"FINAL": [], "INT": [], "MCH": []}
         bone_parties_names["FINAL"] = [bone.name for bone in context.selected_bones]
+        
+        # Disconnect bones to prevent index out of bound
+        bpy.ops.armature.parent_clear(type='DISCONNECT')
+        for bone_name in bone_parties_names["FINAL"]:
+            edit_bone = armature.data.edit_bones.get(bone_name)
+            if edit_bone:
+                edit_bone.select_head = True
+                edit_bone.select_tail = True
+                edit_bone.select = True
 
         # Get current mirror mode
         mirror_mode = bpy.context.object.data.use_mirror_x
