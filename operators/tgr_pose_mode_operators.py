@@ -288,10 +288,10 @@ class TGR_OT_IsolateBone(bpy.types.Operator):
         # Loop through bone parties
         for final_bone_name, int_bone_name, mch_bone_name in zip(bone_parties_names["FINAL"], bone_parties_names["INT"], bone_parties_names["MCH"]):
             # Get the bones
-            final_bone = context.object.data.edit_bones[final_bone_name]
-            int_bone = context.object.data.edit_bones[int_bone_name]
-            mch_bone = context.object.data.edit_bones[mch_bone_name]
-            
+            final_bone = armature.data.get(final_bone_name)
+            int_bone = armature.data.get(int_bone_name)
+            mch_bone = armature.data.get(mch_bone_name)
+           
             # Set the parent of the final bone to the int bone
             final_bone.parent = int_bone
             # Set the parent of the int bone to the root bone
