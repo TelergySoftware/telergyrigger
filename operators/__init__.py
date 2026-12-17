@@ -40,7 +40,7 @@ from .tgr_ui_operators import (
 # Add classes from tgr_utilities_operators
 from .tgr_utilities_operators import (TGR_OT_AddPrefix,
                                       TGR_OT_AddSuffix,
-                                      TGR_OT_AssignBonesToCollection,
+                                      TGR_OT_SetBonesCollectionMembership,
                                       TGR_OT_AutoColorBones,
                                       TGR_OT_AutoCorrectUseDeform,
                                       TGR_OT_CleanNameUp,
@@ -108,7 +108,7 @@ OPERATOR_CLASSES = [
     # Utilities Operators
     TGR_OT_AddPrefix,
     TGR_OT_AddSuffix,
-    TGR_OT_AssignBonesToCollection,
+    TGR_OT_SetBonesCollectionMembership,
     TGR_OT_AutoColorBones,
     TGR_OT_AutoCorrectUseDeform,
     TGR_OT_CleanNameUp,

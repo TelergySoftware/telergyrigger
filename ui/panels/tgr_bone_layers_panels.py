@@ -35,7 +35,7 @@ class TGR_PT_View3D_Panel_BoneCollections(TGR_PT_BASE):
         main_row.prop(collection, "is_visible", toggle=True, text=collection.name)
         lock_icon = 'UNLOCKED' if collection.name not in collection_props.locked_collections else 'LOCKED'
         if not edit_mode:
-            main_row.operator('tgr.assign_bones_to_collection', icon='REC', text="").name = collection.name
+            main_row.operator('tgr.set_bones_collection_membership', icon='REC', text="").collection_name = collection.name
             main_row.operator('tgr.select_layer_bones', icon='RESTRICT_SELECT_OFF', text="").name = collection.name            
         if edit_mode:
             main_row.operator('tgr.rename_collection', icon='GREASEPENCIL', text="").collection = collection.name

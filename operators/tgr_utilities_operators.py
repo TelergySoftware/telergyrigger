@@ -511,17 +511,22 @@ class TGR_OT_SelectCollectionBones(bpy.types.Operator):
 
 
 # ------------- LAYERS -------------
-class TGR_OT_AssignBonesToCollection(bpy.types.Operator):
-    """Assign the selected bones to the specified collection, press shift to keep the previous collections"""
-    bl_idname = "tgr.assign_bones_to_collection"
-    bl_label = "Assign Bones to Collection"
+class TGR_OT_SetBonesCollectionMembership(bpy.types.Operator):
+    """Assign or remove selected bones from the specified collection"""
+    bl_idname = "tgr.set_bones_collection_membership"
+    bl_label = "Set Bone Collection Membership"
+    bl_description = "Use SHIFT to keep the bones in the collections they already are and ALT to remove them"
     bl_options = {"REGISTER", "UNDO"}
-    
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self.shift = False
 
-    name: bpy.props.StringProperty(name="Collection Name", default="")
+    collection_name: bpy.props.StringProperty(name="Collection Name", default="")
+    move: bpy.props.BoolProperty(
+        name="Move Bones to Collection",
+        options={'HIDDEN'},
+    )
+    remove: bpy.props.BoolProperty(
+        name="Remove Bones from Collection",
+        options={'HIDDEN'}
+    )
 
     @classmethod
     def poll(cls, context):
@@ -536,27 +541,33 @@ class TGR_OT_AssignBonesToCollection(bpy.types.Operator):
         return is_armature and (is_edit_mode or is_pose_mode)
 
     def execute(self, context):
-        collections = context.object.tgr_props.armature.data.collections_all
+        collections = context.object.data.collections_all
 
         if context.mode == 'EDIT_ARMATURE':
             # Set the layer of the selected bones
             for bone in context.selected_bones:
-                collections[self.name].assign(bone)
-                if not self.shift:
-                    for collection in collections:
-                        if collection.name == self.name:
-                            continue
-                        collection.unassign(bone)
+                if self.remove:
+                    collections[self.collection_name].unassign(bone)
+                else:
+                    collections[self.collection_name].assign(bone)
+                    if not self.move:
+                        for collection in collections:
+                            if collection.name == self.collection_name:
+                                continue
+                            collection.unassign(bone)
                 
         elif context.mode == 'POSE':
             # Set the layer of the selected bones
             for bone in context.selected_pose_bones:
-                collections[self.name].assign(bone.bone)
-                if not self.shift:
-                    for collection in collections:
-                        if collection.name == self.name:
-                            continue
-                        collection.unassign(bone)
+                if self.remove:
+                    collections[self.collection_name].unassign(bone.bone)
+                else:    
+                    collections[self.collection_name].assign(bone.bone)
+                    if not self.move:
+                        for collection in collections:
+                            if collection.name == self.collection_name:
+                                continue
+                            collection.unassign(bone)
 
         update_armature(context)
                         
@@ -564,9 +575,10 @@ class TGR_OT_AssignBonesToCollection(bpy.types.Operator):
 
     def invoke(self, context, event):
         # Check if the shift key is pressed
-        self.shift = event.shift
+        self.move = event.shift
+        self.remove = event.alt
         return self.execute(context)
-
+    
 
 class TGR_OT_LockBonesFromCollection(bpy.types.Operator):
     """Lock all bones that belongs to the specified collection"""
