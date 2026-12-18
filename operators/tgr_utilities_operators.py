@@ -512,10 +512,11 @@ class TGR_OT_SelectCollectionBones(bpy.types.Operator):
 
 # ------------- LAYERS -------------
 class TGR_OT_SetBonesCollectionMembership(bpy.types.Operator):
-    """Assign or remove selected bones from the specified collection"""
+    """Move or remove selected bones from the specified collection
+    Use SHIFT to keep the bones in the collections they already are and ALT to remove them"""
     bl_idname = "tgr.set_bones_collection_membership"
     bl_label = "Set Bone Collection Membership"
-    bl_description = "Use SHIFT to keep the bones in the collections they already are and ALT to remove them"
+
     bl_options = {"REGISTER", "UNDO"}
 
     collection_name: bpy.props.StringProperty(name="Collection Name", default="")
