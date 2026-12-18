@@ -493,8 +493,9 @@ class TGR_OT_SelectCollectionBones(bpy.types.Operator):
         if not current_mode == 'POSE':
             bpy.ops.object.mode_set(mode='POSE')
         # Select all the bones of the specified collection
-        for bone in context.object.tgr_props.armature.data.collections_all[self.name].bones:
-            bone.select = True
+        for bone in context.object.data.collections_all[self.name].bones:
+            pose_bone = context.object.pose.bones[bone.name]
+            pose_bone.select = True
         
         # Restore the previous armature mode
         if not current_mode == 'POSE':
