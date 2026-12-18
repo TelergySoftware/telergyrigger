@@ -617,9 +617,9 @@ class TGR_OT_LockBonesFromCollection(bpy.types.Operator):
 
         # Check if the collection is locked and change its state
         if collection.name in collection_props.locked_collections:
-            collection_props.locked_collections.remove(collection.name)
+            collection_props.set_locked_state(collection.name, False)
         else:
-            collection_props.locked_collections.add(collection.name)
+            collection_props.set_locked_state(collection.name, True)
 
         for bone in bones:
             bone.hide_select = collection.name in collection_props.locked_collections

@@ -30,8 +30,36 @@ class TGR_Collection_Properties(bpy.types.PropertyGroup):
         default=False
     )
     
-    locked_collections: set = set()
-
+    locked_collections_string: bpy.props.StringProperty(
+        name="Locked Collections",
+        description="String containing all locked collections separated by |"
+    )
+    
+    def get_locked_state(self, collection: str) -> bool:
+        """Returns True if the collection name given is in the locked collections string"""
+        return collection in self.locked_collections
+    
+    @property
+    def locked_collections(self) -> set[str]:
+        return set(
+            [c for c in self.locked_collections_string.split("|") if c]
+        )
+        
+    
+    def set_locked_state(self, collection: str, locked: bool = True) -> bool:
+        if not collection:
+            return False
+        
+        locked_collections = self.locked_collections
+        
+        if locked:
+            locked_collections.add(collection)
+        
+        else:
+            locked_collections.remove(collection)
+        
+        self.locked_collections_string = "|".join(locked_collections)
+        return True
 
 class TGR_RIG_UI_Properties(bpy.types.PropertyGroup):
     """ Properties for the Rig UI panel """
