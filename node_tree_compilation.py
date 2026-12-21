@@ -68,7 +68,7 @@ BLENDER_ICONS = get_cached_blender_icons()
 
 
 # =========================================================================
-# Naming Helpers
+# Function Helpers
 # =========================================================================
 def clean_name(name: str) -> str:
     """Returns the given name with all non-alphanumeric characters replaced by a single underscore"""
@@ -81,6 +81,67 @@ def clean_name(name: str) -> str:
         return f"n_{clean_name}"
 
     return re.sub(r'^(\d+)_*(.+)$', r'\2_\1', clean_name)
+
+
+def resolve_input_source(socket: NodeSocket | None) -> tuple[Node, NodeSocket] | None:
+    """
+    Follows a valid input link upstream passing through NodeReroutes
+    Returns a tuple with the origin node and the origin socket
+    or None if unlinked or invalid
+    """
+    visited = set()
+    current_socket = socket
+    
+    while current_socket and current_socket.is_linked:
+        link = next((l for l in current_socket.links if l.is_valid), None)
+        if link is None:
+            return None
+        
+        src_node = link.from_node
+        src_socket = link.from_socket
+        
+        if src_node.bl_idname != "NodeReroute":
+            return src_node, src_socket
+        
+        ptr = src_node.as_pointer()
+        if ptr in visited:
+            return None
+        visited.add(ptr)
+        current_socket = src_node.inputs[0] if src_node.inputs else None
+    
+    return None
+
+
+def resolve_output_targets(socket: NodeSocket | None) -> list[tuple[Node, NodeSocket]]:
+    """
+    Walks forward from an output socket through any valid links
+    and returns all reachable target node and target socket pairs
+    """
+    if not socket or not socket.is_linked:
+        return []
+    
+    targets = []
+    visited = set()
+    stack = [socket]
+    
+    while stack:
+        current_socket = stack.pop()
+        for link in current_socket.links:
+            if not link.is_valid:
+                continue
+            
+            dst_node = link.to_node
+            dst_socket = link.to_socket
+            
+            if dst_node.bl_idname == "NodeReroute":
+                ptr = dst_node.as_pointer()
+                if ptr not in visited and dst_node.outputs:
+                    visited.add(ptr)
+                    stack.append(dst_node.outputs[0])
+            else:
+                targets.append((dst_node, dst_socket))
+    return targets
+    
 
 # =========================================================================
 # Compiler Context and Writer
@@ -296,9 +357,8 @@ class PropertyGroupCompiler(Compiler):
             writer.new_line(f"class {cls_name}(PropertyGroup):")
 
             fields = [
-                socket.links[0].from_node
-                for socket in pg_node.inputs
-                if socket.is_linked
+                res[0] for socket in pg_node.inputs
+                if (res := resolve_input_source(socket))
             ]
 
             with writer.indented():
@@ -403,9 +463,9 @@ class PanelCompiler(Compiler):
                     writer.new_line()
                     has_items = False
                     for socket in panel.inputs:
-                        if socket.is_linked:
+                        if res := resolve_input_source(socket):
                             self._compile_layout_node(
-                                writer, socket.links[0].from_node, "layout", level=0)
+                                writer, res[0], "layout", level=0)
                             has_items = True
                     if not has_items:
                         writer.new_line("pass")
@@ -427,10 +487,9 @@ class PanelCompiler(Compiler):
                 if node.height > 0:
                     writer.new_line(f"{var}.scale_y = {node.height}")
                 for socket in node.inputs:
-                    if socket.is_linked:
-                        linked_node = socket.links[0].from_node
+                    if (res := resolve_input_source(socket)):
                         self._compile_layout_node(
-                            writer, linked_node, var, level + 1)
+                            writer, res[0], var, level + 1)
 
             case "TGR_LY_ND_Column":
                 var = f"col_{level}"
@@ -439,31 +498,31 @@ class PanelCompiler(Compiler):
                 if node.height > 0:
                     writer.new_line(f"{var}.scale_y = {node.height}")
                 for socket in node.inputs:
-                    if socket.is_linked:
-                        linked_node = socket.links[0].from_node
+                    if (res := resolve_input_source(socket)):
                         self._compile_layout_node(
-                            writer, linked_node, var, level + 1)
+                            writer, res[0], var, level + 1)
 
             case "TGR_LY_ND_Box":
                 var = f"box_{level}"
                 writer.new_line(f"{var} = {parent_layout}.box()")
                 for socket in node.inputs:
-                    if socket.is_linked:
-                        linked_node = socket.links[0].from_node
+                    if (res := resolve_input_source(socket)):
                         self._compile_layout_node(
-                            writer, linked_node, var, level + 1)
+                            writer, res[0], var, level + 1)
 
             case "TGR_LY_ND_Grid":
                 var = f"grid_{level}"
                 writer.new_line(f"{var} = {parent_layout}.grid_flow(columns={node.columns}, even_columns={node.even_columns}, align={node.align})")
                 for socket in node.inputs:
-                    if socket.is_linked:
-                        linked_node = socket.links[0].from_node
+                    if (res := resolve_input_source(socket)):
                         self._compile_layout_node(
-                            writer, linked_node, var, level + 1)
+                            writer, res[0], var, level + 1)
 
             case "TGR_LY_ND_Split":
-                if not (node.inputs[0].is_linked and node.inputs[1].is_linked):
+                if not (
+                    (left_res := resolve_input_source(node.inputs[0]))
+                    and
+                    (right_res := resolve_input_source(node.inputs[1]))):
                     return
 
                 var = f"split_{level}"
@@ -471,8 +530,8 @@ class PanelCompiler(Compiler):
                     f"{var} = {parent_layout}.split(factor={node.factor})")
                 writer.new_line(f"{var}_left = {var}.column()")
                 writer.new_line(f"{var}_right = {var}.column()")
-                linked_node_left = node.inputs[0].links[0].from_node
-                linked_node_right = node.inputs[1].links[0].from_node
+                linked_node_left = left_res[0]
+                linked_node_right = right_res[0]
 
                 left_level = level if linked_node_left.bl_idname != "TGR_LY_ND_Split" else level + 1
                 self._compile_layout_node(
@@ -514,21 +573,26 @@ class PanelCompiler(Compiler):
 
     def _compile_layout_prop(self, writer: Writer, prop_layout_node: Node, parent_layout: str) -> None:
         prop_socket = prop_layout_node.inputs.get("Prop")
-        if not prop_socket or not prop_socket.is_linked:
+        
+        if not (res := resolve_input_source(prop_socket)):
             return
 
-        src_node = prop_socket.links[0].from_node
+        src_node = res[0]
         owner_data_path = ""
         prop_id = ""
 
         if src_node.bl_idname == "TGR_PF_ND_Get_Property":
             field_node = src_node.current_node
-            if not field_node or not field_node.outputs[0].is_linked:
+            if not (
+                field_node
+                or not resolve_input_source(field_node.outputs[0])
+            ):
                 return
             pg_node = next(
                 (
-                    link.to_node for link in field_node.outputs[0].links
-                    if link.to_node.bl_idname == "TGR_PP_ND_PropertyGroup"
+                    target[0]
+                    for target in resolve_output_targets(field_node.outputs[0])
+                    if target[0].bl_idname == "TGR_PP_ND_PropertyGroup"
                 ),
                 None,
             )
@@ -555,7 +619,7 @@ class PanelCompiler(Compiler):
             return
 
         text_socket = prop_layout_node.inputs.get("Text")
-        if text_socket and text_socket.is_linked:
+        if res := resolve_input_source(text_socket):
             text_arg = f"str({self._resolve_socket_expr(text_socket)})"
         else:
             text_arg = repr(text_socket.default_value if text_socket else "")
@@ -575,10 +639,10 @@ class PanelCompiler(Compiler):
         parent_layout: str,
     ) -> None:
         op_socket = op_layout_node.inputs.get("Operator")
-        if not op_socket or not op_socket.is_linked:
+        if not (res := resolve_input_source(op_socket)):
             return
         
-        op_node = op_socket.links[0].from_node
+        op_node = res[0]
         if op_node.bl_idname != "TGR_EX_ND_Operator" or not op_node.exec_name.strip():
             return
         
@@ -587,7 +651,7 @@ class PanelCompiler(Compiler):
         
         text_socket = op_layout_node.inputs.get("Text")
         if text_socket:
-            if text_socket.is_linked:
+            if resolve_input_source(text_socket):
                 kwargs.append(f"text=str({self._resolve_socket_expr(text_socket)})")
             else:
                 kwargs.append(f"text={text_socket.default_value!r}")
@@ -596,11 +660,13 @@ class PanelCompiler(Compiler):
             kwargs.append(f"icon={op_layout_node.icon!r}")
         
         depress_socket = op_layout_node.inputs.get("Depress")
-        if depress_socket and (depress_socket.is_linked or depress_socket.default_value):
+        depress_res = resolve_input_source(depress_socket)
+        if depress_socket and (depress_res or depress_socket.default_value):
             kwargs.append(f"depress=bool({self._resolve_socket_expr(depress_socket)})")
         
         emboss_socket = op_layout_node.inputs.get("Emboss")
-        if emboss_socket and (emboss_socket.is_linked or not emboss_socket.default_value):
+        emboss_res = resolve_input_source(emboss_socket)
+        if emboss_socket and (emboss_res or not emboss_socket.default_value):
             kwargs.append(f"emboss=bool({self._resolve_socket_expr(emboss_socket)})")
             
         kw_string = (", " + ", ".join(kwargs)) if kwargs else ""
@@ -608,9 +674,8 @@ class PanelCompiler(Compiler):
 
     def _resolve_socket_expr(self, socket: NodeSocket) -> str:
         """Resolves either a linked value/property node or the socket's default value"""
-        if socket.is_linked:
-            link = socket.links[0]
-            return self._eval_value_node(link.from_node, link.from_socket)
+        if res := resolve_input_source(socket):
+            return self._eval_value_node(res[0], res[1])
         value = getattr(socket, "default_value", None)
         if hasattr(value, "__len__") and not isinstance(value, str):
             return repr(tuple(value))
@@ -639,13 +704,14 @@ class PanelCompiler(Compiler):
                 if socket_name == "Name":
                     return repr(field_node.name)
                 
-                if not field_node.outputs[0].is_linked:
+                field_node_targets = resolve_output_targets(field_node.outputs[0])
+                if not field_node_targets:
                     return "None"
                 
                 pg_node = next(
                     (
-                        link.to_node for link in field_node.outputs[0].links
-                        if link.to_node.bl_idname == "TGR_PP_ND_PropertyGroup"
+                        target[0] for target in field_node_targets
+                        if target[0].bl_idname == "TGR_PP_ND_PropertyGroup"
                     ),
                     None,
                 )
@@ -682,13 +748,13 @@ class PanelCompiler(Compiler):
     def _eval_condition(self, node: Node, socket: NodeSocket) -> str | None:
         match node.bl_idname:
             case "TGR_FC_ND_Compare":
-                if not (node.inputs[0].is_linked and node.inputs[1].is_linked):
+                res_a = resolve_input_source(node.inputs[0])
+                res_b = resolve_input_source(node.inputs[1])
+                if not (res_a and res_b):
                     return None
 
-                link_a = node.inputs[0].links[0]
-                link_b = node.inputs[1].links[0]
-                value_a = self._eval_value_node(link_a.from_node, link_a.from_socket)
-                value_b = self._eval_value_node(link_b.from_node, link_b.from_socket)
+                value_a = self._eval_value_node(res_a[0], res_a[1])
+                value_b = self._eval_value_node(res_b[0], res_b[1])
 
                 ops = {
                     'EQUAL': '==', 'NOT_EQUAL': '!=',
@@ -704,21 +770,21 @@ class PanelCompiler(Compiler):
 
             case "TGR_FC_ND_And" | "TGR_FC_ND_Or":
                 kw = "and" if node.bl_idname == "TGR_FC_ND_And" else "or"
-                if not (node.inputs[0].is_linked and node.inputs[1].is_linked):
+                res_a = resolve_input_source(node.inputs[0])
+                res_b = resolve_input_source(node.inputs[1])
+                if not (res_a and res_b):
                     return None
-                link_a, link_b = node.inputs[0].links[0], node.inputs[1].links[0]
                 condition_a = self._eval_condition(
-                    link_a.from_node, link_a.from_socket)
+                    res_a[0], res_a[1])
                 condition_b = self._eval_condition(
-                    link_b.from_node, link_b.from_socket)
+                    res_b[0], res_b[1])
                 return f"({condition_a} {kw} ({condition_b}))" if (condition_a and condition_b) else None
 
             case "TGR_FC_ND_Not":
-                if not node.inputs[0].is_linked:
+                if res := resolve_input_source(node.inputs[0]):
                     return None
-                link = node.inputs[0].links[0]
                 condition_a = self._eval_condition(
-                    link.from_node, link.from_socket)
+                    res[0], res[1])
                 return f"not ({condition_a})" if condition_a else None
 
             case "TGR_LY_ND_BoneCollection":
@@ -734,17 +800,19 @@ class PanelCompiler(Compiler):
                 return None
 
     def _compile_if(self, writer: Writer, if_node: Node, parent_layout: str, level: int = 0) -> None:
-        true_node = if_node.inputs[1].links[0].from_node if if_node.inputs[1].is_linked else None
-        false_node = if_node.inputs[2].links[0].from_node if if_node.inputs[2].is_linked else None
+        true_res = resolve_input_source(if_node.inputs[1])
+        false_res = resolve_input_source(if_node.inputs[2])
+        true_node = true_res[0] if true_res else None
+        false_node = false_res[0] if false_res else None
 
-        if not if_node.inputs[0].is_linked:
+        
+        if not (condition_res := resolve_input_source(if_node.inputs[0])):
             branch = true_node if if_node.default_condition else false_node
             self._compile_layout_node(writer, branch, parent_layout, level)
             return
 
-        cond_link = if_node.inputs[0].links[0]
         condition = self._eval_condition(
-            cond_link.from_node, cond_link.from_socket)
+            condition_res[0], condition_res[1])
         if not condition:
             return
 

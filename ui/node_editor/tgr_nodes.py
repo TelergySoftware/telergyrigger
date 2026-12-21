@@ -19,6 +19,8 @@ from ...node_tree_compilation import (
     get_tree_state,
     run_tgr_ui_generator,
     clean_name,
+    resolve_input_source,
+    resolve_output_targets,
 )
 
 from ...executables import (
@@ -75,10 +77,13 @@ def build_catalog(tree: NodeTree) -> dict[str, Node]:
         "TGR_PF_ND_Vector"
     )
     for node in tree.nodes:
-        if node.bl_idname not in property_nodes or not node.outputs[0].is_linked:
+        if node.bl_idname not in property_nodes:
             continue
 
-        if not any(link.to_node.bl_idname == "TGR_PP_ND_PropertyGroup" for link in node.outputs[0].links):
+        out_targets = resolve_output_targets(node.outputs[0])
+        if not any(
+            target[0].bl_idname == "TGR_PP_ND_PropertyGroup" for target in out_targets
+        ):
             continue
 
         catalog[node.field_id] = node
@@ -100,10 +105,46 @@ def invalidate_property_catalog(tree: NodeTree) -> None:
 
     if key in _property_catalogs:
         del _property_catalogs[key]
- 
+
+# ===========================================================
+# Helper Functions
+# ===========================================================
+
+def _sync_dynamic_inputs(
+     node: Node,
+     socket_type: str,
+     prefix: str,
+     min_inputs: int = 1,
+     pad_width: int = 2,
+ ) -> None:
+    """Crash-safe helper for growing/shrinking dynaming input sockets"""
+    if not node.inputs:
+        return
+    
+    last_socket = node.inputs[-1]
+    should_grow = (
+        last_socket.is_linked
+        and bool(last_socket.links)
+        and is_socket_link_compatible(last_socket.links[0].from_socket, last_socket)
+    )
+    del last_socket  # Releasing C RNA pointer before mutating node.inputs
+    
+    if should_grow:
+        new_index = len(node.inputs) + 1 - (min_inputs - 1)
+        node.inputs.new(socket_type, f"{prefix} {new_index:0{pad_width}}")
+        return
+    
+    while (
+        len(node.inputs) > min_inputs 
+        and not node.inputs[-1].is_linked
+        and not node.inputs[-2].is_linked
+    ):
+        node.inputs.remove(node.inputs[-1])
+
 # ===========================================================
 # VALUE NODES
 # ===========================================================
+
 
 class TGR_VL_ND_Float(Node):
     bl_idname = "TGR_VL_ND_Float"
@@ -232,9 +273,10 @@ class TGR_PF_ND_Get_Property(Node):
         if not any(socket.is_linked for socket in self.outputs):
             return
 
-        for link in self.outputs[0].links:
-            if link.to_node.bl_idname == "TGR_LY_ND_Prop":
-                link.to_node.update()
+        out_targets = resolve_output_targets(self.outputs[0])
+        for target in out_targets:
+            if target[0].bl_idname == "TGR_LY_ND_Prop":
+                target[0].update()
         
         compile_panels(self, context)
 
@@ -340,6 +382,7 @@ class TGR_PF_ND_Float(BasePropertyNode):
             f"min={self.min_value}, max={self.max_value}, "
             f"description='{self.description}'{self._update_param_get()}"
         )
+    
     @property
     def prop_type(self) -> str:
         return "FloatProperty"
@@ -527,16 +570,7 @@ class TGR_PF_ND_Enum(BasePropertyNode):
         self.outputs.new('TGR_SKT_Property', "Prop")
 
     def update(self):
-        if not self.inputs:
-            return
-
-        if self.inputs[-1].is_linked:
-            new_index = len(self.inputs) + 1
-            self.inputs.new('TGR_SKT_EnumItem', f"Item {new_index:02d}")
-
-        while len(self.inputs) > 2 and not self.inputs[-2].is_linked:
-            self.inputs.remove(self.inputs[-1])
-
+        _sync_dynamic_inputs(self, 'TGR_SKT_EnumItem', "Item", min_inputs=2)
         compile_props(self, bpy.context)
 
     def draw_buttons(self, context, layout):
@@ -631,23 +665,12 @@ class TGR_PP_ND_PropertyGroup(Node):
     
     def init(self, context):
         self.inputs.new('TGR_SKT_Property', "Property 01")
-    
-    def insert_link(self, link):
-        if not is_socket_link_compatible(link.from_socket, link.to_socket):
-            link.is_valid = False
 
     def update(self):
-        if not self.inputs:
-            return
 
         invalidate_property_catalog(self.id_data)
 
-        if self.inputs[-1].is_linked:
-            new_index = len(self.inputs) + 1
-            self.inputs.new('TGR_SKT_Property', f"Property {new_index:02d}")
-
-        while len(self.inputs) > 1 and not self.inputs[-2].is_linked:
-            self.inputs.remove(self.inputs[-1])
+        _sync_dynamic_inputs(self, 'TGR_SKT_Property', "Property")
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "name", text="", placeholder="Name")
@@ -655,6 +678,7 @@ class TGR_PP_ND_PropertyGroup(Node):
 # ===========================================================
 # EXECUTABLE NODES
 # ===========================================================
+
 
 def _on_operator_meta_update(self, context):
     if getattr(self, "_is_syncing", False):
@@ -676,6 +700,7 @@ def _on_operator_meta_update(self, context):
                     other["_is_syncing"] = False
     
     compile_operators(self, context)
+
 
 class TGR_EX_ND_Operator(Node):
     bl_idname = "TGR_EX_ND_Operator"
@@ -772,7 +797,6 @@ class TGR_EX_ND_Operator(Node):
             )
             op.exec_id = self.exec_id
             
-        
         else:
             row = layout.row(align=True)
             edit_op = row.operator(
@@ -861,6 +885,7 @@ class TGR_EX_ND_Callback(Node):
     def executable_string(self) -> str:
         """Returns the executable string for the execute method"""
         return executable_string_get(self, "CALLBACK")
+    
     @property
     def exists_in_text(self):
         return executable_start_line_get("CALLBACK", self.exec_id) is not None
@@ -918,15 +943,7 @@ class BaseDynamicLayoutNode(Node):
     default_input_type = 'TGR_SKT_Layout'
 
     def update(self):
-        if not self.inputs:
-            return
-
-        if self.inputs[-1].is_linked:
-            new_index = len(self.inputs) + 1
-            self.inputs.new(self.default_input_type, f"Item {new_index:02d}")
-
-        while len(self.inputs) > 1 and not self.inputs[-2].is_linked:
-            self.inputs.remove(self.inputs[-1])
+        _sync_dynamic_inputs(self, self.default_input_type, "Item")
 
 
 class TGR_LY_ND_Row(BaseDynamicLayoutNode):
@@ -1044,6 +1061,7 @@ class TGR_LY_ND_Empty(Node):
 
 
 _PANEL_ENUM_CACHE: list[tuple[str, str, str]] = []
+
 
 class TGR_LY_ND_Panel(BaseDynamicLayoutNode):
     bl_idname = "TGR_LY_ND_Panel"
@@ -1163,7 +1181,8 @@ class TGR_LY_ND_Prop(Node):
 
     def update(self):
         prop_input = self.inputs.get("Prop")
-        if not prop_input.is_linked or prop_input.links[0].from_socket.bl_idname != "TGR_SKT_Property":
+        prop_res = resolve_input_source(prop_input)
+        if not prop_res or prop_res[0].bl_idname != "TGR_SKT_Property":
             for input_socket in self.inputs[2:]:
                 self.inputs.remove(input_socket)
             return
