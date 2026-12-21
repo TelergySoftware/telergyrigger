@@ -502,7 +502,6 @@ class TGR_OT_SelectCollectionBones(bpy.types.Operator):
             mode = 'EDIT' if current_mode == 'EDIT_ARMATURE' else 'OBJECT'
             bpy.ops.object.mode_set(mode=mode)
         
-
         return {"FINISHED"}
 
     def invoke(self, context, event):
