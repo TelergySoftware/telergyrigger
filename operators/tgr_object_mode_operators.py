@@ -16,10 +16,11 @@ def init_tgr_collections():
     collections[0].name = def_prefix
     collections[0]["locked"] = False
     
-    # Create the "ORG", "MCH" and "ROOT" collections
+    # Create the "ORG", "MCH", "ROOT" and "TMP" collections
     collections.new(name=org_prefix)["locked"] = False
     collections.new(name=mch_prefix)["locked"] = False
     collections.new(name="ROOT")["locked"] = False
+    collections.new(name="TMP")["locked"] = False
     
 
 class TGR_OT_AddTGRArmature(bpy.types.Operator):
