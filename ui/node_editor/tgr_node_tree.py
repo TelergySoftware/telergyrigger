@@ -147,6 +147,19 @@ def _run_deferred_link_validation() -> None:
         if tree is None or tree.bl_idname != "TGR_NT_UI":
             continue
         
+        for node in tree.nodes:
+            if node.bl_idname != "NodeReroute":
+                continue
+            
+            in_socket = node.inputs[0] if node.inputs else None
+            if in_socket and in_socket.is_linked:
+                origin_socket = _resolve_upstream_origin(in_socket.links[0].from_socket)
+                if origin_socket and origin_socket.node.bl_idname != "NodeReroute":
+                    target_idname = origin_socket.bl_idname
+                    if node.socket_idname != target_idname:
+                        node.socket_idname = target_idname
+                        needs_redraw = True
+        
         for link in tree.links:
             compatible = is_socket_link_compatible(link.from_socket, link.to_socket)
             
