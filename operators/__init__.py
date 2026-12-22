@@ -59,7 +59,8 @@ from .tgr_utilities_operators import (TGR_OT_AddPrefix,
 from .tgr_weight_paint_operators import (TGR_OT_ToggleDeformerConstraint,
                                          TGR_OT_ActivateBrush,
                                          TGR_OT_LoadWPBrushes,
-                                         TGR_OT_WP_CleanUp,)
+                                         TGR_OT_WP_CleanUp,
+                                         TGR_OT_WP_ToggleFallOffShape,)
 # Add classes from tgr_presset_operators
 from .tgr_presset_operators import (TGR_OT_Create_Tweak_FK_Chain,
                                     TGR_OT_Create_IKFK_Switch,)
@@ -129,6 +130,7 @@ OPERATOR_CLASSES = [
     TGR_OT_ActivateBrush,
     TGR_OT_LoadWPBrushes,
     TGR_OT_WP_CleanUp,
+    TGR_OT_WP_ToggleFallOffShape,
 
     # Presset Operators
     TGR_OT_Create_Tweak_FK_Chain,

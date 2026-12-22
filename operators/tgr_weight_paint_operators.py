@@ -123,3 +123,26 @@ class TGR_OT_WP_CleanUp(bpy.types.Operator):
         bpy.ops.object.vertex_group_normalize_all(group_select_mode='BONE_DEFORM', lock_active=False)
 
         return {'FINISHED'}
+
+
+class TGR_OT_WP_ToggleFallOffShape(bpy.types.Operator):
+    """Toggle between SPHERE and PROJECTED falloff shape"""
+    bl_idname = "tgr.toggle_falloff_shape"
+    bl_label = "Toggle Fall-Off shape"
+    bl_options = {'INTERNAL'}
+    
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'PAINT_WEIGHT'
+    
+    def execute(self, context):
+        current_brush = context.tool_settings.weight_paint.brush
+        match current_brush.falloff_shape:
+            case 'SPHERE':
+                current_brush.falloff_shape = 'PROJECTED'
+            case 'PROJECTED':
+                current_brush.falloff_shape = 'SPHERE'
+            case _:
+                self.report({'ERROR'}, f"Invalid shape {current_brush.falloff_shape}")
+                return {'CANCELLED'}
+        return {'FINISHED'}

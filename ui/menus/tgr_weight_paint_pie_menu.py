@@ -59,7 +59,9 @@ class TGR_MT_WP_Extras_PieMenu(bpy.types.Menu):
         # North
         icon = "HIDE_OFF" if context.space_data.overlay.show_bones else "HIDE_ON"
         pie.prop(context.space_data.overlay, "show_bones", icon=icon)
-        pie.separator()
+        falloff_shape = context.tool_settings.weight_paint.brush.falloff_shape
+        falloff_icon = "PROP_PROJECTED" if falloff_shape == "PROJECTED" else "SPHERE"
+        pie.operator("tgr.toggle_falloff_shape", text=falloff_shape, icon=falloff_icon)
         pie.separator()
         pie.operator("object.vertex_group_smooth", text="Smooth", icon="SMOOTHCURVE")
         pie.separator()
